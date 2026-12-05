@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Maxim MAX9296A GMSL2 deserializer (e.g. Waveshare MAX9296 GMSL Deser Module,
+ * 22-pin 4-lane CSI-2) on CAM1 (default) or CAM0 of the Raspberry Pi 5.
+ *
+ * Drivers: max9296a, max96717-gmsl, max-serdes, i2c-atr (Maxim serdes framework).
+ *
+ *   dtoverlay=gmsl-max9296a                       deserializer only (bring-up test)
+ *   dtoverlay=gmsl-max9296a,ser-max96717          + MAX96717(F) serializer on GMSL link A
+ *   dtoverlay=gmsl-max9296a,ser-max9295a          + MAX9295A serializer on GMSL link A
+ *   ...,cam0                                      use CAM0 instead of CAM1
+ *   ...,addr=0x4a                                 other deserializer address (DIP switch)
+ *   ...,link-frequency=<Hz>                       CSI-2 link frequency (default 1.2 GHz)
+ *
+ * The camera sensor behind the serializer is not described yet: it is added per camera
+ * model (sensor node + serializer CSI input port) once the camera is known.
+ */
+/dts-v1/;
+/plugin/;
+
+/{
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&i2c0if>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@2 {
+		target = <&i2c0mux>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	/* The camera connector enable GPIO powers the board: keep it on. */
+	reg_frag: fragment@3 {
+		target = <&cam1_reg>;
+		__overlay__ {
+			startup-delay-us = <100000>;
+			regulator-always-on;
+		};
+	};
+
+	i2c_frag: fragment@100 {
+		target = <&i2c_csi_dsi>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			des: deserializer@48 {
+				compatible = "maxim,max9296a";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				reg = <0x48>;
+				status = "okay";
+
+				des_ports: ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* port@0/@1: GMSL link A/B (added by ser-* below) */
+
+					/* port@2: MIPI CSI-2 PHY0 -> Raspberry Pi CSI-2 receiver */
+					port@2 {
+						reg = <2>;
+						des_csi_ep: endpoint {
+							data-lanes = <1 2 3 4>;
+							link-frequencies = /bits/ 64 <1200000000>;
+							remote-endpoint = <&csi_ep>;
+						};
+					};
+				};
+
+				/* I2C behind GMSL link A (i2c-atr channel 0) */
+				des_i2c_a: i2c@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+				};
+			};
+		};
+	};
+
+	csi_frag: fragment@101 {
+		target = <&csi1>;
+		__overlay__ {
+			status = "okay";
+
+			port {
+				csi_ep: endpoint {
+					remote-endpoint = <&des_csi_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
+	/* MAX96717(F): port@0 = CSI-2 input, port@1 = GMSL output */
+	fragment@110 {
+		target = <&des_i2c_a>;
+		__dormant__ {
+			ser96717: serializer@40 {
+				compatible = "maxim,max96717";
+				reg = <0x40>;
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@1 {
+						reg = <1>;
+						ser96717_gmsl_ep: endpoint {
+							remote-endpoint = <&des_gmsl_a_ep_96717>;
+						};
+					};
+				};
+
+				/* Sensor control bus is passed through the serializer */
+				i2c-gate {
+					#address-cells = <1>;
+					#size-cells = <0>;
+				};
+			};
+		};
+	};
+
+	fragment@111 {
+		target = <&des_ports>;
+		__dormant__ {
+			port@0 {
+				reg = <0>;
+				des_gmsl_a_ep_96717: endpoint {
+					remote-endpoint = <&ser96717_gmsl_ep>;
+				};
+			};
+		};
+	};
+
+	/* MAX9295A: port@0/@1 = CSI-2 inputs A/B, port@2 = GMSL output */
+	fragment@112 {
+		target = <&des_i2c_a>;
+		__dormant__ {
+			ser9295a: serializer@40 {
+				compatible = "maxim,max9295a";
+				reg = <0x40>;
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@2 {
+						reg = <2>;
+						ser9295a_gmsl_ep: endpoint {
+							remote-endpoint = <&des_gmsl_a_ep_9295a>;
+						};
+					};
+				};
+
+				i2c-gate {
+					#address-cells = <1>;
+					#size-cells = <0>;
+				};
+			};
+		};
+	};
+
+	fragment@113 {
+		target = <&des_ports>;
+		__dormant__ {
+			port@0 {
+				reg = <0>;
+				des_gmsl_a_ep_9295a: endpoint {
+					remote-endpoint = <&ser9295a_gmsl_ep>;
+				};
+			};
+		};
+	};
+
+	__overrides__ {
+		addr = <&des>, "reg:0";
+		link-frequency = <&des_csi_ep>, "link-frequencies#0";
+		ser-max96717 = <0>, "+110+111";
+		ser-max9295a = <0>, "+112+113";
+		cam0 = <&i2c_frag>, "target:0=", <&i2c_csi_dsi0>,
+		       <&csi_frag>, "target:0=", <&csi0>,
+		       <&reg_frag>, "target:0=", <&cam0_reg>;
+	};
+};

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Maxim GMSL2/3 serializer/deserializer framework (Analog Devices), taken from
+# https://github.com/intel/Intel-MIPI-CSI-Camera-Reference-Driver (drivers/media/i2c/maxim-serdes).
+# Symbols are prefixed with VIDEO_MAXIM_ so they do not clash with the upstream
+# max96714/max96717 drivers in drivers/media/i2c.
+
+config VIDEO_MAXIM_SERDES
+	tristate "Maxim GMSL2/3 Serializer and Deserializer framework"
+	depends on VIDEO_DEV
+	depends on I2C
+	select I2C_ATR
+	select I2C_MUX
+	select MEDIA_CONTROLLER
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  Common framework for the Maxim GMSL2/3 serializer and deserializer
+	  drivers. The module will be called max-serdes.
+
+config VIDEO_MAXIM_MAX96717
+	tristate "Maxim MAX9295A/MAX96717 GMSL2 Serializer (serdes framework)"
+	depends on COMMON_CLK
+	depends on I2C
+	depends on PINCTRL
+	select VIDEO_MAXIM_SERDES
+	select GENERIC_PINCONF
+	select GENERIC_PINCTRL_GROUPS
+	select GENERIC_PINMUX_FUNCTIONS
+	select GPIOLIB
+	help
+	  MAX9295A, MAX9295D, MAX96717, MAX96717F and MAX96793 serializers
+	  (MIPI CSI-2 in, GMSL2/3 out). The module will be called max96717-gmsl.
+
+config VIDEO_MAXIM_MAX9296A
+	tristate "Maxim MAX9296A GMSL2 Dual Deserializer (serdes framework)"
+	depends on I2C
+	select VIDEO_MAXIM_SERDES
+	help
+	  MAX9296A, MAX96716A, MAX96792A dual and MAX96714 single
+	  deserializers (GMSL2/3 in, MIPI CSI-2 out), e.g. the Waveshare
+	  MAX9296 GMSL deserializer board. The module will be called max9296a.

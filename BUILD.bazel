@@ -1435,6 +1435,7 @@ _RPI_OVERLAY_OUTS = [
     "arch/arm64/boot/dts/overlays/fsm-demo.dtbo",
     "arch/arm64/boot/dts/overlays/gc9a01.dtbo",
     "arch/arm64/boot/dts/overlays/ghost-amp.dtbo",
+    "arch/arm64/boot/dts/overlays/gmsl-max9296a.dtbo",
     "arch/arm64/boot/dts/overlays/goodix.dtbo",
     "arch/arm64/boot/dts/overlays/googlevoicehat-soundcard.dtbo",
     "arch/arm64/boot/dts/overlays/gpio-charger.dtbo",
@@ -1745,6 +1746,10 @@ _RPI_MODULE_OUTS = [
 _RPI5_VENDOR_MODULE_OUTS = [
     # keep sorted
     "drivers/hailo/hailo_pci.ko",
+    "drivers/i2c/i2c-atr.ko",
+    "drivers/media/i2c/maxim-serdes/max-serdes.ko",
+    "drivers/media/i2c/maxim-serdes/max9296a.ko",
+    "drivers/media/i2c/maxim-serdes/max96717-gmsl.ko",
 ]
 
 kernel_build(
