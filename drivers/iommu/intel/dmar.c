@@ -945,6 +945,18 @@ static inline void setup_iommu_init_hooks(void)
 	x86_platform.iommu_shutdown = intel_iommu_shutdown;
 }
 
+static bool dmar_required(void)
+{
+	/* tboot supersedes any user/platform opt */
+	if (!intel_iommu_tboot_noforce && tboot_enabled())
+		return true;
+
+	if (!no_iommu && (!dmar_disabled || dmar_platform_optin()))
+		return true;
+
+	return false;
+}
+
 void __init detect_intel_iommu(void)
 {
 	int ret;
@@ -958,8 +970,7 @@ void __init detect_intel_iommu(void)
 	if (!ret)
 		ret = dmar_walk_dmar_table((struct acpi_table_dmar *)dmar_tbl,
 					   &validate_drhd_cb);
-	if (!ret && !no_iommu && !iommu_detected &&
-	    (!dmar_disabled || dmar_platform_optin())) {
+	if (!ret && !iommu_detected && dmar_required()) {
 		iommu_detected = 1;
 		/* Make sure ACS will be enabled */
 		pci_request_acs();
@@ -1372,6 +1383,18 @@ static int qi_check_fault(struct intel_iommu *iommu, int index, int wait_index)
 		 *
 		 * 0 value of ite_sid means old VT-d device, no ite_sid value.
 		 * see Intel VT-d spec r4.1, section 11.4.9.9
+		 *
+		 * NOTE: with pKVM, ATS is only enabled for devices listed in
+		 * SATC (see is_dev_in_satc() gating in iommu_set_lm_ce()/
+		 * iommu_set_sm_ce()), and SATC devices are SoC-integrated and
+		 * not hot-removable, so the device-released/not-present
+		 * scenario handled here cannot occur as a result of device
+		 * unplug by the user. It may still occur if the device is
+		 * malfunctioning or if an abrupt device removal is triggered
+		 * by host kernel or (importantly!) by privileged host userspace
+		 * via sysfs. Thus it may still cause a hard lockup of the
+		 * system due to an infinite ATS invalidate retry loop in these
+		 * cases.
 		 */
 		if (ite_sid) {
 			dev = device_rbtree_find(iommu, ite_sid);
@@ -1644,8 +1667,12 @@ void qi_flush_dev_iotlb(struct intel_iommu *iommu, u16 sid, u16 pfsid,
 	if (!(iommu->gcmd & DMA_GCMD_TE))
 		return;
 #else
-	if (!(iommu->vgsts & DMA_GSTS_TES))
-		return;
+	/*
+	 * Translation is never disabled after enabling during initialization.
+	 * And this is not called before IOMMU is initialized in pKVM.
+	 * If this is called with translation disabled, it means a bug in pKVM!
+	 */
+	BUG_ON(!(iommu->vgsts & DMA_GSTS_TES));
 #endif
 
 	qi_desc_dev_iotlb(sid, pfsid, qdep, addr, mask, &desc);
@@ -1688,8 +1715,12 @@ void qi_flush_dev_iotlb_pasid(struct intel_iommu *iommu, u16 sid, u16 pfsid,
 	if (!(iommu->gcmd & DMA_GCMD_TE))
 		return;
 #else
-	if (!(iommu->vgsts & DMA_GSTS_TES))
-		return;
+	/*
+	 * Translation is never disabled after enabling during initialization.
+	 * And this is not called before IOMMU is initialized in pKVM.
+	 * If this is called with translation disabled, it means a bug in pKVM!
+	 */
+	BUG_ON(!(iommu->vgsts & DMA_GSTS_TES));
 #endif
 
 	qi_desc_dev_iotlb_pasid(sid, pfsid, pasid,
@@ -1799,7 +1830,7 @@ int dmar_enable_qi(struct intel_iommu *iommu)
 	if (iommu->qi)
 		return 0;
 
-	iommu->qi = kmalloc(sizeof(*qi), GFP_ATOMIC);
+	iommu->qi = kzalloc(sizeof(*qi), GFP_ATOMIC);
 	if (!iommu->qi)
 		return -ENOMEM;
 

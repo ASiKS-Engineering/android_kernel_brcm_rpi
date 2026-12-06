@@ -69,6 +69,14 @@ static unsigned int intercept_w_msrs[] = {
 	MSR_CORE_PERF_GLOBAL_CTRL,
 	MSR_IA32_APICBASE,
 	X2APIC_MSR(APIC_ID),
+	MSR_IA32_XSS,
+	/* User-return MSRs (except MSR_EFER which is isolated via VMCS): */
+	MSR_SYSCALL_MASK,
+	MSR_LSTAR,
+	MSR_CSTAR,
+	MSR_TSC_AUX,
+	MSR_STAR,
+	MSR_IA32_TSX_CTRL,
 };
 
 u64 pkvm_total_reserve_pages(void)
@@ -139,6 +147,7 @@ static __init int pkvm_setup_host_vmcs_config(void)
 	struct vmcs_config_setting setting = {
 		.cpu_based_vm_exec_ctrl_req =
 			CPU_BASED_INTR_WINDOW_EXITING |
+			CPU_BASED_USE_IO_BITMAPS |
 			CPU_BASED_USE_MSR_BITMAPS |
 			CPU_BASED_ACTIVATE_SECONDARY_CONTROLS,
 		.cpu_based_vm_exec_ctrl_opt = 0,
@@ -263,6 +272,15 @@ static __init int pkvm_setup_host_vm(struct pkvm_hyp *pkvm)
 		pr_err("no kvm_vmx memory\n");
 		return -ENOMEM;
 	}
+
+	kvmx->io_bitmap = pkvm_sym(pkvm_early_alloc_contig)(2);
+	if (!kvmx->io_bitmap) {
+		pr_err("no io_bitmap pages\n");
+		return -ENOMEM;
+	}
+
+	if (pkvm_sym(gsmi_present))
+		__set_bit(pkvm_sym(smi_command_port), kvmx->io_bitmap);
 
 	kvmx->kvm.arch.pkvm.handle = PKVM_HOST_VM_HANDLE;
 	/*
@@ -456,7 +474,7 @@ static __init int pkvm_setup_per_cpu(int cpu)
 	 * as the same percpu base will be used by the pKVM and the host in the
 	 * debug build.
 	 */
-	if (pkvm_sym(pkvm_setup_per_cpu)(cpu, __pa(__per_cpu_offset[cpu]),
+	if (pkvm_sym(pkvm_setup_per_cpu)(cpu, __per_cpu_offset[cpu],
 					 __pa(pcpu), __pa(vcpu))) {
 		pr_err("no percpu page for CPU%d\n", cpu);
 		return -ENOMEM;
@@ -464,6 +482,16 @@ static __init int pkvm_setup_per_cpu(int cpu)
 #endif
 
 	return 0;
+}
+
+static bool mitigate_eibrs_pbrsb(void)
+{
+	/*
+	 * Make sure FILL_RETURN_BUFFER in vmx/vmenter.S has been patched
+	 * to fill RSB after vmexit.
+	 */
+	return boot_cpu_has(X86_FEATURE_RSB_VMEXIT_LITE) ||
+	       boot_cpu_has(X86_FEATURE_RSB_VMEXIT);
 }
 
 static bool mitigate_spectre_v2(struct cpuinfo_x86 *c)
@@ -479,8 +507,8 @@ static bool mitigate_spectre_v2(struct cpuinfo_x86 *c)
 		return false;
 
 	if (boot_cpu_has_bug(X86_BUG_EIBRS_PBRSB)) {
-		/* Fill RSB after vmexit */
-		set_cpu_cap(&pkvm_sym(boot_cpu_data), X86_FEATURE_RSB_VMEXIT_LITE);
+		if (!mitigate_eibrs_pbrsb())
+			return false;
 
 		clear_bit(X86_BUG_EIBRS_PBRSB, (unsigned long *)c->x86_capability);
 		pr_info("mitigated eibrs_pbrsb when mitigating spectre_v2\n");
@@ -559,21 +587,16 @@ static bool mitigate_bhi(void)
 	return true;
 }
 
-static bool mitigate_eibrs_pbrsb(void)
-{
-	/* Fill RSB after vmexit */
-	set_cpu_cap(&pkvm_sym(boot_cpu_data), X86_FEATURE_RSB_VMEXIT_LITE);
-
-	return true;
-}
-
 static bool mitigate_rfds(void)
 {
 	if (!(x86_read_arch_cap_msr() & ARCH_CAP_RFDS_CLEAR))
 		return false;
 
-	set_cpu_cap(&pkvm_sym(boot_cpu_data), X86_FEATURE_CLEAR_CPU_BUF);
-	return true;
+	/*
+	 * Make sure CLEAR_CPU_BUFFERS has been patched to clear CPU register file
+	 * via VERW.
+	 */
+	return boot_cpu_has(X86_FEATURE_CLEAR_CPU_BUF);
 }
 
 static bool mitigate_vmscape(struct cpuinfo_x86 *c)
@@ -627,7 +650,7 @@ static bool mitigate_vmscape(struct cpuinfo_x86 *c)
  * Set SPEC_CTRL_BHI_DIS_S in spec ctrl MSR to mitigate BHI bug.
  *
  * 7) X86_BUG_EIBRS_PBRSB.
- * Fill RSB after vmexit.
+ * Requires SW sequence to fill RSB after vmexit.
  *
  * 8) X86_BUG_RFDS.
  * Requires ARCH_CAP_RFDS_CLEAR to clears CPU register file via VERW.
@@ -1013,6 +1036,8 @@ static __init void init_host_state_area(struct vcpu_vmx *vmx)
 
 static __init void init_execution_control(struct vcpu_vmx *vmx)
 {
+	struct kvm_vmx *kvmx = to_kvm_vmx(vmx->vcpu.kvm);
+
 	/* Preemption timer is toggled dynamically */
 	pin_controls_set(vmx, pkvm_sym(host_vmcs_config).pin_based_exec_ctrl &
 			      ~PIN_BASED_VMX_PREEMPTION_TIMER);
@@ -1041,12 +1066,6 @@ static __init void init_execution_control(struct vcpu_vmx *vmx)
 	if (boot_cpu_has(X86_FEATURE_INTEL_PT))
 		secondary_exec_controls_clearbit(vmx, SECONDARY_EXEC_PT_USE_GPA);
 
-	/*
-	 * Shadow VMCS will not be used as the VMCS will be exposed via PV-based
-	 * method.
-	 */
-	vmcs_write64(VMCS_LINK_POINTER, INVALID_GPA);
-
 	/* Host VM owns cr3 */
 	vmcs_write32(CR3_TARGET_COUNT, 0);
 
@@ -1054,6 +1073,9 @@ static __init void init_execution_control(struct vcpu_vmx *vmx)
 	vmcs_write32(EXCEPTION_BITMAP, 0);
 
 	vmcs_write64(MSR_BITMAP, __pa(vmx->vmcs01.msr_bitmap));
+
+	vmcs_write64(IO_BITMAP_A, __pa(kvmx->io_bitmap));
+	vmcs_write64(IO_BITMAP_B, __pa((u8 *)kvmx->io_bitmap + PAGE_SIZE));
 
 	/*
 	 * Host VM owns cr0 and cr4 except VMXE bit.
@@ -1122,6 +1144,7 @@ static __init void init_vmentry_control(struct vcpu_vmx *vmx)
 static __init int pkvm_host_init_vmx(struct vcpu_vmx *vmx)
 {
 	vmx->loaded_vmcs = &vmx->vmcs01;
+	vmcs_clear(vmx->loaded_vmcs->vmcs);
 	vmcs_load(vmx->loaded_vmcs->vmcs);
 	vmx->loaded_vmcs->cpu = smp_processor_id();
 
@@ -1165,16 +1188,11 @@ static noinline int local_deprivilege_cpu(void)
 static DEFINE_PER_CPU(bool, deprivileged);
 static __init void pkvm_host_reprivilege_cpu(void *data)
 {
-	unsigned long flags;
-	int cpu = get_cpu();
+	int cpu = smp_processor_id();
 	int ret;
 
-	if (!this_cpu_read(deprivileged)) {
-		put_cpu();
+	if (!this_cpu_read(deprivileged))
 		return;
-	}
-
-	local_irq_save(flags);
 
 	/*
 	 * Load the RW GDT page for reprivilege code
@@ -1201,12 +1219,9 @@ static __init void pkvm_host_reprivilege_cpu(void *data)
 		this_cpu_write(deprivileged, false);
 		kvm_cpu_vmxoff();
 		pr_info("%s: CPU%d back in host mode\n", __func__, cpu);
-	} else {
-		pr_warn("%s: CPU%d failed to reprivilege(err=%d)\n", __func__, cpu, ret);
 	}
 
-	local_irq_restore(flags);
-	put_cpu();
+	*(int *)data = ret;
 }
 
 static __init void pkvm_host_reprivilege_cpus(void)
@@ -1214,11 +1229,16 @@ static __init void pkvm_host_reprivilege_cpus(void)
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
+		int ret, reprivilege_ret = 0;
+
 		if (!per_cpu(deprivileged, cpu))
 			continue;
 
-		smp_call_function_single(cpu, pkvm_host_reprivilege_cpu,
-					 NULL, true);
+		ret = smp_call_function_single(cpu, pkvm_host_reprivilege_cpu,
+					       &reprivilege_ret, true);
+		if (ret || reprivilege_ret)
+			panic("CPU%d failed to reprivilege(smp_call=%d, reprivilege=%d)\n",
+			      cpu, ret, reprivilege_ret);
 	}
 }
 
@@ -1303,6 +1323,13 @@ static void do_pkvm_hyp_init(void *data)
 			.va	= (unsigned long)__va(pkvm_mem_base + data_size),
 			.pa	= pkvm_mem_base + data_size,
 			.size	= pkvm_mem_size - data_size,
+			.prot	= pgprot_val(PAGE_KERNEL),
+		},
+		{
+			.type	= PKVM_RESERVED_USED_MEMORY,
+			.va	= (unsigned long)__va(pkvm_mem32_base),
+			.pa	= pkvm_mem32_base,
+			.size	= pkvm_mem32_size,
 			.prot	= pgprot_val(PAGE_KERNEL),
 		},
 		{
@@ -1445,6 +1472,14 @@ int __init vmx_pkvm_init(void)
 
 	pkvm_setup_syms();
 
+	/*
+	 * Must be before pkvm_setup_host_vm(), since io_bitmap setup depends
+	 * on whether gsmi is present or not.
+	 */
+	ret = pkvm_gsmi_init();
+	if (ret)
+		goto out;
+
 	ret = pkvm_setup_host_vmcs_config();
 	if (ret) {
 		pr_err("setup host vmcs config failed\n");
@@ -1531,6 +1566,8 @@ int __init vmx_pkvm_init(void)
 	 */
 	WARN_ON(set_memory_np((unsigned long)__va(pkvm_mem_base),
 			      pkvm_mem_size >> PAGE_SHIFT));
+	WARN_ON(set_memory_np((unsigned long)__va(pkvm_mem32_base),
+			      pkvm_mem32_size >> PAGE_SHIFT));
 
 	pkvm_hypercall(init_finalize);
 

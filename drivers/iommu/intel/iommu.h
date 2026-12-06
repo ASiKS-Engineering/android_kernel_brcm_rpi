@@ -406,7 +406,6 @@
 /* PERFINTRSTS_REG */
 #define DMA_PERFINTRSTS_PIS	((u32)1)
 
-#ifndef __PKVM_HYP__
 #define IOMMU_WAIT_OP(iommu, offset, op, cond, sts)			\
 do {									\
 	cycles_t start_time = get_cycles();				\
@@ -419,17 +418,6 @@ do {									\
 		cpu_relax();						\
 	}								\
 } while (0)
-#else
-#define IOMMU_WAIT_OP(iommu, offset, op, cond, sts)			\
-do {									\
-	while (1) {							\
-		sts = op(iommu->reg + offset);				\
-		if (cond)						\
-			break;						\
-		cpu_relax();						\
-	}								\
-} while (0)
-#endif /* !__PKVM_HYP__ */
 
 #define QI_LENGTH	256	/* queue length */
 
@@ -690,6 +678,11 @@ struct dmar_domain {
 	u8 iotlb_sync_map:1;		/* Need to flush IOTLB cache or write
 					 * buffer when creating mappings.
 					 */
+#if defined(CONFIG_PKVM_INTEL) && !defined(__PKVM_HYP__)
+	u8 pkvm_nested:1;		/* pKVM hypervisor uses nested
+					 * translation for this domain.
+					 */
+#endif
 
 #ifndef __PKVM_HYP__
 	spinlock_t lock;		/* Protect device tracking lists */
@@ -743,10 +736,11 @@ struct dmar_domain {
 			struct mmu_notifier notifier;
 		};
 	};
+#endif
 
 	struct iommu_domain domain;	/* generic domain data structure for
 					   iommu core */
-#else
+#ifdef __PKVM_HYP__
 	/* virtual address */
 	struct dma_pte	*pgd;
 	/* max guest address width */
@@ -765,6 +759,12 @@ struct dmar_domain {
 	atomic_t refcount;
 	unsigned int index;
 	struct pkvm_memcache mc;
+
+	/* parent page table which the user domain is nested on */
+	struct dmar_domain *s2_domain;
+	/* page table attributes */
+	struct iommu_hwpt_vtd_s1 s1_cfg;
+
 	/*
 	 * Lock to protect the mapping operations
 	 * on this domain.
@@ -774,8 +774,22 @@ struct dmar_domain {
 	struct qi_batch _qi_batch;		/* domain->qi_batch = &domain->_qi_batch */
 
 	struct hlist_node hnode;
-#endif /* !__PKVM_HYP__ */
+#endif /* __PKVM_HYP__ */
 };
+
+#ifndef __PKVM_HYP__
+#ifdef CONFIG_PKVM_INTEL
+static inline bool domain_pkvm_nested(struct dmar_domain *domain)
+{
+	return domain->pkvm_nested;
+}
+#else
+static inline bool domain_pkvm_nested(struct dmar_domain *domain)
+{
+	return false;
+}
+#endif
+#endif
 
 /*
  * In theory, the VT-d 4.0 spec can support up to 2 ^ 16 counters.
@@ -960,6 +974,8 @@ struct dev_pasid_info {
 #endif
 };
 #else
+/* Pull in struct pasid_table definition for _pasid_table */
+#include "pasid.h"
 struct device_domain_info {
 	u8 bus;			/* PCI bus number */
 	u8 devfn;		/* PCI devfn number */
@@ -972,8 +988,40 @@ struct device_domain_info {
 	u8 ats_enabled:1;
 	u8 ats_qdep;
 	struct intel_iommu *iommu; /* IOMMU used by this device */
+	struct pasid_table _pasid_table;
 	struct pasid_table *pasid_table; /* pasid table */
 };
+
+static inline void pkvm_populate_pfsid(struct device_domain_info *info)
+{
+	if (info->ats_supported && ecap_dit(info->iommu->ecap)) {
+		/*
+		 * Device is in SATC and optimistically assuming that a well crafted SATC
+		 * would contain only physical functions, its safe to set pfsid = bdf.
+		 * TODO: We should probably be verifying SATC for existence of only
+		 * physical functions during pkvm initialization.
+		 */
+		info->pfsid = PCI_DEVID(info->bus, info->devfn);
+	} else {
+		info->pfsid = 0;
+	}
+}
+
+static inline void pkvm_populate_dev_info_from_ce(struct device_domain_info *info,
+						  struct context_entry *ce)
+{
+	/*
+	 * Derive the device's ATS state from the live context entry so
+	 * the device-TLB flush below is driven by hardware state rather
+	 * than a host-supplied flag. Bit 2 is CE.DTE in scalable mode;
+	 * in legacy mode the only translation type that sets it is
+	 * CONTEXT_TT_DEV_IOTLB, so the same test is valid for both.
+	 */
+	info->ats_supported = !!(ce->lo & BIT_ULL(2));
+	info->ats_enabled = info->ats_supported;
+
+	pkvm_populate_pfsid(info);
+}
 #endif /* !__PKVM_HYP__ */
 
 static inline void __iommu_flush_cache(
@@ -1250,8 +1298,14 @@ static inline void context_clear_entry(struct context_entry *context)
 	context->hi = 0;
 }
 
+#ifndef __PKVM_HYP__
 void domain_context_clear_one(struct device_domain_info *info,
 			      u8 bus, u8 devfn);
+#else
+void domain_context_clear_one(struct device_domain_info *info,
+			      u8 bus, u8 devfn,
+			      struct dmar_domain **domain);
+#endif
 int domain_context_mapping_one(struct dmar_domain *domain,
 			       struct intel_iommu *iommu,
 #ifdef __PKVM_HYP__
@@ -1574,7 +1628,7 @@ void cache_tag_flush_range_np(struct dmar_domain *domain, unsigned long start,
 			      unsigned long end);
 
 void intel_context_flush_no_pasid(struct device_domain_info *info,
-				  struct context_entry *context, u16 did);
+				  struct context_entry *context, u16 did, u16 sid);
 
 #ifndef __PKVM_HYP__
 int intel_iommu_enable_prq(struct intel_iommu *iommu);
@@ -1589,7 +1643,13 @@ void intel_iommu_disable_iopf(struct device *dev);
 static inline int iopf_for_domain_set(struct iommu_domain *domain,
 				      struct device *dev)
 {
+	struct device_domain_info *info = dev_iommu_priv_get(dev);
+
 	if (!domain || !domain->iopf_handler)
+		return 0;
+
+	/* SVA with non-IOMMU/PRI IOPF handling is allowed. */
+	if (domain->type == IOMMU_DOMAIN_SVA && !info->pri_supported)
 		return 0;
 
 	return intel_iommu_enable_iopf(dev);
@@ -1598,7 +1658,12 @@ static inline int iopf_for_domain_set(struct iommu_domain *domain,
 static inline void iopf_for_domain_remove(struct iommu_domain *domain,
 					  struct device *dev)
 {
+	struct device_domain_info *info = dev_iommu_priv_get(dev);
+
 	if (!domain || !domain->iopf_handler)
+		return;
+
+	if (domain->type == IOMMU_DOMAIN_SVA && !info->pri_supported)
 		return;
 
 	intel_iommu_disable_iopf(dev);
@@ -1673,6 +1738,10 @@ static inline bool intel_domain_is_ss_paging(struct dmar_domain *domain)
 }
 #endif /* !__PKVM_HYP__ */
 
+#ifdef CONFIG_PKVM_INTEL
+extern bool intel_iommu_pkvm_use_nested;
+#endif
+
 #ifdef CONFIG_INTEL_IOMMU
 extern int intel_iommu_sm;
 extern int intel_iommu_superpage;
@@ -1709,6 +1778,7 @@ static inline bool ecmd_has_pmu_essential(struct intel_iommu *iommu)
 
 extern int dmar_disabled;
 extern int intel_iommu_enabled;
+extern int intel_iommu_tboot_noforce;
 #else
 static inline int iommu_calculate_agaw(struct intel_iommu *iommu)
 {
@@ -1721,6 +1791,7 @@ static inline int iommu_calculate_max_sagaw(struct intel_iommu *iommu)
 #define dmar_disabled	(1)
 #define intel_iommu_enabled (0)
 #define intel_iommu_sm (0)
+#define intel_iommu_tboot_noforce (0)
 #endif
 
 #ifndef __PKVM_HYP__

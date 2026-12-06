@@ -70,7 +70,7 @@ static int rwbf_quirk;
  * (used when kernel is launched w/ TXT)
  */
 static int force_on = 0;
-static int intel_iommu_tboot_noforce;
+int intel_iommu_tboot_noforce;
 static int no_platform_optin;
 
 #define ROOT_ENTRY_NR (VTD_PAGE_SIZE/sizeof(struct root_entry))
@@ -170,7 +170,10 @@ static void device_rbtree_remove(struct device_domain_info *info)
 	unsigned long flags;
 
 	spin_lock_irqsave(&iommu->device_rbtree_lock, flags);
-	rb_erase(&info->node, &iommu->device_rbtree);
+	if (!RB_EMPTY_NODE(&info->node)) {
+		rb_erase(&info->node, &iommu->device_rbtree);
+		RB_CLEAR_NODE(&info->node);
+	}
 	spin_unlock_irqrestore(&iommu->device_rbtree_lock, flags);
 }
 
@@ -213,6 +216,16 @@ int dmar_disabled = !IS_ENABLED(CONFIG_INTEL_IOMMU_DEFAULT_ON);
 #endif /* !__PKVM_HYP__ */
 int intel_iommu_sm = IS_ENABLED(CONFIG_INTEL_IOMMU_SCALABLE_MODE_DEFAULT_ON);
 int intel_iommu_superpage = 1;
+
+#ifdef CONFIG_PKVM_INTEL
+/*
+ * Enable pKVM hypervisor to configure devices for nested translation (if IOMMU
+ * supports nested feature), when host configures a device for first level
+ * translation. Host EPT is used as the second stage page table for nested
+ * translation. Can be disabled via intel_iommu=pkvm_nested_off.
+ */
+bool intel_iommu_pkvm_use_nested = true;
+#endif
 
 #ifndef __PKVM_HYP__
 int intel_iommu_enabled = 0;
@@ -280,6 +293,11 @@ static int __init intel_iommu_setup(char *str)
 		} else if (!strncmp(str, "tboot_noforce", 13)) {
 			pr_info("Intel-IOMMU: not forcing on after tboot. This could expose security risk for tboot\n");
 			intel_iommu_tboot_noforce = 1;
+#ifdef CONFIG_PKVM_INTEL
+		} else if (!strncmp(str, "pkvm_nested_off", 15)) {
+			pr_info("Disable nested translation in pKVM\n");
+			intel_iommu_pkvm_use_nested = false;
+#endif
 		} else {
 			pr_notice("Unknown option - '%s'\n", str);
 		}
@@ -723,7 +741,9 @@ void dmar_fault_dump_ptes(struct intel_iommu *iommu, u16 source_id,
 		return;
 	}
 
-	if (pasid_pte_get_pgtt(pte) == PASID_ENTRY_PGTT_FL_ONLY) {
+	if (pasid_pte_get_pgtt(pte) == PASID_ENTRY_PGTT_FL_ONLY ||
+	    (pkvm_enabled() &&
+	     pasid_pte_get_pgtt(pte) == PASID_ENTRY_PGTT_NESTED)) {
 		level = pte->val[2] & BIT_ULL(2) ? 5 : 4;
 		pgtable = phys_to_virt(pte->val[2] & VTD_PAGE_MASK);
 	} else {
@@ -747,7 +767,7 @@ static struct dma_pte *pfn_to_dma_pte(struct dmar_domain *domain,
 
 	if (!domain_pfn_supported(domain, pfn))
 		/* Address beyond IOMMU's addressing capabilities. */
-		return NULL;
+		return ERR_PTR(-EINVAL);
 
 	parent = domain->pgd;
 
@@ -769,11 +789,11 @@ static struct dma_pte *pfn_to_dma_pte(struct dmar_domain *domain,
 							     SZ_4K);
 
 			if (!tmp_page)
-				return NULL;
+				return ERR_PTR(-ENOMEM);
 #else
 			tmp_page = pop_pkvm_memcache_page(&domain->mc, pkvm_phys_to_virt);
 			if (!tmp_page)
-				return NULL;
+				return ERR_PTR(-ENOMEM);
 			memset(tmp_page, 0, VTD_PAGE_SIZE);
 #endif
 
@@ -798,7 +818,10 @@ static struct dma_pte *pfn_to_dma_pte(struct dmar_domain *domain,
 			}
 			else
 				domain_flush_cache(domain, pte, sizeof(*pte));
+		} else if (WARN_ON_ONCE(dma_pte_superpage(pte))) {
+			return ERR_PTR(-EEXIST);
 		}
+
 		if (level == 1)
 			break;
 
@@ -1465,6 +1488,9 @@ static void iommu_disable_translation(struct intel_iommu *iommu)
 	u32 sts;
 	unsigned long flag;
 
+	if (pkvm_enabled())
+		return;
+
 	if (iommu_skip_te_disable && iommu->drhd->gfx_dedicated &&
 	    (cap_read_drain(iommu->cap) || cap_write_drain(iommu->cap)))
 		return;
@@ -1607,7 +1633,8 @@ static void copied_context_tear_down(struct intel_iommu *iommu,
 	assert_spin_locked(&iommu->lock);
 
 	did_old = context_domain_id(context);
-	context_clear_entry(context);
+	context_clear_present(context);
+	__iommu_flush_cache(iommu, context, sizeof(*context));
 
 	if (did_old < cap_ndoms(iommu->cap)) {
 		iommu->flush.flush_context(iommu, did_old,
@@ -1617,6 +1644,9 @@ static void copied_context_tear_down(struct intel_iommu *iommu,
 		iommu->flush.flush_iotlb(iommu, did_old, 0, 0,
 					 DMA_TLB_DSI_FLUSH);
 	}
+
+	context_clear_entry(context);
+	__iommu_flush_cache(iommu, context, sizeof(*context));
 
 	clear_context_copied(iommu, bus, devfn);
 }
@@ -1654,6 +1684,8 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 	struct device_domain_info *info =
 			domain_lookup_dev_info(domain, iommu, bus, devfn);
 	u16 did = domain_id_iommu(domain, iommu);
+#else
+	struct pkvm_device dev = { .info = info };
 #endif
 	int translation = CONTEXT_TT_MULTI_LEVEL;
 	struct dma_pte *pgd = domain->pgd;
@@ -1683,7 +1715,11 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 	if (!context)
 		goto out_unlock;
 
+#ifndef __PKVM_HYP__
 	ret = 0;
+#else
+	ret = -EEXIST;
+#endif
 	if (context_present(context) && !context_copied(iommu, bus, devfn))
 		goto out_unlock;
 
@@ -1692,13 +1728,9 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 #endif
 
 #ifdef __PKVM_HYP__
-	ret = pkvm_get_domain_cache_tag_assign(pgd, did,
-					       IOMMU_NO_PASID, info);
-	if (ret) {
-		pr_err("iommu%d: failed to get the domain for pgd: %p\n",
-		       iommu->seq_id, pgd);
+	ret = cache_tag_assign_domain(domain, did, &dev, IOMMU_NO_PASID);
+	if (ret)
 		goto out_unlock;
-	}
 #endif
 	context_clear_entry(context);
 	context_set_domain_id(context, did);
@@ -1791,34 +1823,32 @@ static int hardware_largepage_caps(struct dmar_domain *domain, unsigned long iov
  */
 static void switch_to_super_page(struct dmar_domain *domain,
 				 unsigned long start_pfn,
-				 unsigned long end_pfn, int level)
+				 unsigned long end_pfn, int level,
+				 struct dma_pte *pte)
 {
 	unsigned long lvl_pages = lvl_to_nr_pages(level);
-	struct dma_pte *pte = NULL;
+	unsigned long orig_start_pfn = start_pfn;
+	bool flush = false;
 
 	if (WARN_ON(!IS_ALIGNED(start_pfn, lvl_pages) ||
 		    !IS_ALIGNED(end_pfn + 1, lvl_pages)))
 		return;
 
 	while (start_pfn <= end_pfn) {
-		if (!pte)
-			pte = pfn_to_dma_pte(domain, start_pfn, &level,
-					     GFP_ATOMIC);
-
 		if (dma_pte_present(pte)) {
 			dma_pte_free_pagetable(domain, start_pfn,
 					       start_pfn + lvl_pages - 1,
 					       level + 1);
-
-			cache_tag_flush_range(domain, start_pfn << VTD_PAGE_SHIFT,
-					      end_pfn << VTD_PAGE_SHIFT, 0);
+			flush = true;
 		}
 
 		pte++;
 		start_pfn += lvl_pages;
-		if (first_pte_in_page(pte))
-			pte = NULL;
 	}
+
+	if (flush)
+		cache_tag_flush_range(domain, orig_start_pfn << VTD_PAGE_SHIFT,
+				      end_pfn << VTD_PAGE_SHIFT, 0);
 }
 
 int domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
@@ -1880,8 +1910,8 @@ int domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
 
 			pte = pfn_to_dma_pte(domain, iov_pfn, &largepage_lvl,
 					     gfp);
-			if (!pte) {
-				ret = -ENOMEM;
+			if (IS_ERR(pte)) {
+				ret = PTR_ERR(pte);
 				goto out;
 			}
 			first_pte = pte;
@@ -1898,7 +1928,7 @@ int domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
 							round_down(nr_pages, lvl_pages),
 							nr_pte_to_next_page(pte) * lvl_pages);
 				end_pfn = iov_pfn + pages_to_remove - 1;
-				switch_to_super_page(domain, iov_pfn, end_pfn, largepage_lvl);
+				switch_to_super_page(domain, iov_pfn, end_pfn, largepage_lvl, pte);
 			} else {
 				pteval &= ~(uint64_t)DMA_PTE_LARGE_PAGE;
 			}
@@ -1910,8 +1940,16 @@ int domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
 		tmp = 0ULL;
 		if (!try_cmpxchg64_local(&pte->val, &tmp, pteval)) {
 #ifdef __PKVM_HYP__
-			if (tmp == pteval)
-				pkvm_host_unuse_dma(dma_pte_addr(pte), VTD_PAGE_SIZE);
+			struct dma_pte unused_pte = {
+				.val = pteval,
+			};
+
+			/*
+			 * Either the pte is mapped with a different value or
+			 * the same value, should unpin the previous pinned
+			 * memory pages.
+			 */
+			pkvm_host_unuse_dma(dma_pte_addr(&unused_pte), lvl_pages * VTD_PAGE_SIZE);
 #endif
 #ifndef __PKVM_HYP__
 			static int dumps = 5;
@@ -2005,7 +2043,12 @@ static void pasid_free_table(struct pasid_dir_entry *dir, int max_pde)
 }
 #endif /* __PKVM_HYP__ */
 
+#ifndef __PKVM_HYP__
 void domain_context_clear_one(struct device_domain_info *info, u8 bus, u8 devfn)
+#else
+void domain_context_clear_one(struct device_domain_info *info, u8 bus, u8 devfn,
+			      struct dmar_domain **domain)
+#endif
 {
 	struct intel_iommu *iommu = info->iommu;
 	struct context_entry *context;
@@ -2014,6 +2057,8 @@ void domain_context_clear_one(struct device_domain_info *info, u8 bus, u8 devfn)
 	bool sm = sm_supported(iommu);
 	u64 pasid_dir_sz;
 	void *pgd = NULL;
+
+	*domain = NULL;
 #endif
 	u16 did;
 
@@ -2037,6 +2082,7 @@ void domain_context_clear_one(struct device_domain_info *info, u8 bus, u8 devfn)
 
 #ifdef __PKVM_HYP__
 	if (context_present(context)) {
+		pkvm_populate_dev_info_from_ce(info, context);
 		if (sm) {
 			pasid_dir = __pkvm_va(context->lo & VTD_PAGE_MASK);
 			pasid_dir_sz = get_pasid_dir_size(context);
@@ -2055,17 +2101,25 @@ void domain_context_clear_one(struct device_domain_info *info, u8 bus, u8 devfn)
 	did = context_domain_id(context);
 	context_clear_present(context);
 	__iommu_flush_cache(iommu, context, sizeof(*context));
+#ifndef __PKVM_HYP__
 	spin_unlock(&iommu->lock);
-	intel_context_flush_no_pasid(info, context, did);
+#endif
+	intel_context_flush_no_pasid(info, context, did, PCI_DEVID(bus, devfn));
 	context_clear_entry(context);
+#ifdef __PKVM_HYP__
+	spin_unlock(&iommu->lock);
+#endif
 	__iommu_flush_cache(iommu, context, sizeof(*context));
 
 #ifdef __PKVM_HYP__
 	if (pasid_dir)
 		pasid_free_table(pasid_dir, pasid_dir_sz);
-	else if (pgd)
-		pkvm_put_domain_cache_tag_unassign(pgd, did,
-						   IOMMU_NO_PASID, info);
+	else if (pgd) {
+		struct pkvm_device dev = { .info = info };
+
+		*domain = pkvm_get_iommu_domain_noref(pgd, did);
+		cache_tag_unassign_domain(*domain, did, &dev, IOMMU_NO_PASID);
+	}
 #endif
 }
 
@@ -2074,12 +2128,10 @@ int __domain_setup_first_level(struct intel_iommu *iommu, struct device *dev,
 			       ioasid_t pasid, u16 did, phys_addr_t fsptptr,
 			       int flags, struct iommu_domain *old)
 {
-	if (!old)
-		return intel_pasid_setup_first_level(iommu, dev, fsptptr, pasid,
-						     did, flags);
-	return intel_pasid_replace_first_level(iommu, dev, fsptptr, pasid, did,
-					       iommu_domain_did(old, iommu),
-					       flags);
+	if (old)
+		intel_pasid_tear_down_entry(iommu, dev, pasid, false);
+
+	return intel_pasid_setup_first_level(iommu, dev, fsptptr, pasid, did, flags);
 }
 
 static int domain_setup_second_level(struct intel_iommu *iommu,
@@ -2087,23 +2139,20 @@ static int domain_setup_second_level(struct intel_iommu *iommu,
 				     struct device *dev, ioasid_t pasid,
 				     struct iommu_domain *old)
 {
-	if (!old)
-		return intel_pasid_setup_second_level(iommu, domain,
-						      dev, pasid);
-	return intel_pasid_replace_second_level(iommu, domain, dev,
-						iommu_domain_did(old, iommu),
-						pasid);
+	if (old)
+		intel_pasid_tear_down_entry(iommu, dev, pasid, false);
+
+	return intel_pasid_setup_second_level(iommu, domain, dev, pasid);
 }
 
 static int domain_setup_passthrough(struct intel_iommu *iommu,
 				    struct device *dev, ioasid_t pasid,
 				    struct iommu_domain *old)
 {
-	if (!old)
-		return intel_pasid_setup_pass_through(iommu, dev, pasid);
-	return intel_pasid_replace_pass_through(iommu, dev,
-						iommu_domain_did(old, iommu),
-						pasid);
+	if (old)
+		intel_pasid_tear_down_entry(iommu, dev, pasid, false);
+
+	return intel_pasid_setup_pass_through(iommu, dev, pasid);
 }
 
 static int domain_setup_first_level(struct intel_iommu *iommu,
@@ -2233,7 +2282,7 @@ static int device_def_domain_type(struct device *dev)
 
 static int intel_iommu_init_qi(struct intel_iommu *iommu)
 {
-	int ret = 0;
+	int ret;
 
 	/*
 	 * Start from the sane iommu hardware state.
@@ -2275,7 +2324,7 @@ static int intel_iommu_init_qi(struct intel_iommu *iommu)
 		pr_info("%s: Using Queued invalidation\n", iommu->name);
 	}
 
-	return ret;
+	return 0;
 }
 
 static int copy_context_table(struct intel_iommu *iommu,
@@ -2283,7 +2332,7 @@ static int copy_context_table(struct intel_iommu *iommu,
 			      struct context_entry **tbl,
 			      int bus, bool ext)
 {
-	int tbl_idx, pos = 0, idx, devfn, ret = 0, did;
+	int tbl_idx, tbl_slot = 0, idx, devfn, ret = 0, did;
 	struct context_entry *new_ce = NULL, ce;
 	struct context_entry *old_ce = NULL;
 	struct root_entry re;
@@ -2299,10 +2348,9 @@ static int copy_context_table(struct intel_iommu *iommu,
 		if (idx == 0) {
 			/* First save what we may have and clean up */
 			if (new_ce) {
-				tbl[tbl_idx] = new_ce;
+				tbl[tbl_idx + tbl_slot] = new_ce;
 				__iommu_flush_cache(iommu, new_ce,
 						    VTD_PAGE_SIZE);
-				pos = 1;
 			}
 
 			if (old_ce)
@@ -2323,6 +2371,9 @@ static int copy_context_table(struct intel_iommu *iommu,
 					goto out;
 				}
 			}
+
+			/* Track if saving UCTP or LCTP entries in scalable mode */
+			tbl_slot = ext && devfn >= 0x80 ? 1 : 0;
 
 			ret = -ENOMEM;
 			old_ce = memremap(old_ce_phys, PAGE_SIZE,
@@ -2352,7 +2403,7 @@ static int copy_context_table(struct intel_iommu *iommu,
 		new_ce[idx] = ce;
 	}
 
-	tbl[tbl_idx + pos] = new_ce;
+	tbl[tbl_idx + tbl_slot] = new_ce;
 
 	__iommu_flush_cache(iommu, new_ce, VTD_PAGE_SIZE);
 
@@ -3381,11 +3432,11 @@ static bool has_external_pci(void)
 
 static int __init platform_optin_force_iommu(void)
 {
-	if ((!dmar_platform_optin() || no_platform_optin || !has_external_pci()) &&
-	    !pkvm_enabled())
+	if ((no_iommu || !dmar_platform_optin() || no_platform_optin ||
+	     !has_external_pci()) && !pkvm_enabled())
 		return 0;
 
-	if (no_iommu || dmar_disabled)
+	if (dmar_disabled)
 		pr_info("Intel-IOMMU force enabled due to platform opt in\n");
 
 	/*
@@ -3396,7 +3447,6 @@ static int __init platform_optin_force_iommu(void)
 		iommu_set_default_passthrough(false);
 
 	dmar_disabled = 0;
-	no_iommu = 0;
 
 	return 1;
 }
@@ -3699,6 +3749,10 @@ static struct dmar_domain *paging_domain_alloc(struct device *dev, bool first_st
 
 	domain->nid = dev_to_node(dev);
 	domain->use_first_level = first_stage;
+#ifdef CONFIG_PKVM_INTEL
+	if (pkvm_enabled() && pkvm_nested_enabled(iommu) && first_stage)
+		domain->pkvm_nested = true;
+#endif
 
 	domain->domain.type = IOMMU_DOMAIN_UNMANAGED;
 
@@ -3748,9 +3802,10 @@ static struct dmar_domain *paging_domain_alloc(struct device *dev, bool first_st
 			kfree(domain);
 			return ERR_PTR(ret);
 		}
-	} else {
-		domain_flush_cache(domain, domain->pgd, PAGE_SIZE);
 	}
+
+	if (!pkvm_enabled() || domain_pkvm_nested(domain))
+		domain_flush_cache(domain, domain->pgd, PAGE_SIZE);
 
 	return domain;
 }
@@ -3858,14 +3913,16 @@ static void intel_iommu_domain_free(struct iommu_domain *domain)
 	if (dmar_domain->pgd) {
 		struct iommu_pages_list freelist =
 			IOMMU_PAGES_LIST_INIT(freelist);
+		int ret = 0;
 
 		if (pkvm_enabled()) {
-			int ret = pkvm_free_domain(dmar_domain);
-
+			ret = pkvm_free_domain(dmar_domain);
 			if (ret)
 				pr_err("pkvm_free_domain failed [pgd=%p] (err=%d)\n",
 					dmar_domain->pgd, ret);
-		} else {
+		}
+
+		if (!ret && (!pkvm_enabled() || domain_pkvm_nested(dmar_domain))) {
 			domain_unmap(dmar_domain, 0, DOMAIN_MAX_PFN(dmar_domain->gaw),
 				     &freelist);
 			iommu_put_pages_list(&freelist);
@@ -3885,6 +3942,10 @@ static int paging_domain_compatible_first_stage(struct dmar_domain *dmar_domain,
 
 	/* Only SL is available in legacy mode */
 	if (!sm_supported(iommu) || !ecap_flts(iommu->ecap))
+		return -EINVAL;
+
+	if (pkvm_enabled() &&
+	    domain_pkvm_nested(dmar_domain) != pkvm_nested_enabled(iommu))
 		return -EINVAL;
 
 	/* Same page size support */
@@ -4027,7 +4088,7 @@ static int intel_iommu_map(struct iommu_domain *domain,
 	   the low bits of hpa would take us onto the next page */
 	size = aligned_nrpages(hpa, size);
 
-	if (pkvm_enabled())
+	if (pkvm_enabled() && !domain_pkvm_nested(dmar_domain))
 		return pkvm_domain_map(dmar_domain, iova >> VTD_PAGE_SHIFT,
 				       hpa >> VTD_PAGE_SHIFT, size, prot, gfp);
 
@@ -4061,14 +4122,17 @@ static size_t intel_iommu_unmap(struct iommu_domain *domain,
 				unsigned long iova, size_t size,
 				struct iommu_iotlb_gather *gather)
 {
+	struct iommu_pages_list freelist = IOMMU_PAGES_LIST_INIT(freelist);
 	struct dmar_domain *dmar_domain = to_dmar_domain(domain);
 	unsigned long start_pfn, last_pfn;
+	struct dma_pte *pte;
 	int level = 0;
 
 	/* Cope with horrid API which requires us to unmap more than the
 	   size argument if it happens to be a large-page mapping. */
-	if (unlikely(!pfn_to_dma_pte(dmar_domain, iova >> VTD_PAGE_SHIFT,
-				     &level, GFP_ATOMIC)))
+	pte = pfn_to_dma_pte(dmar_domain, iova >> VTD_PAGE_SHIFT, &level,
+			     GFP_ATOMIC);
+	if (IS_ERR(pte))
 		return 0;
 
 	if (size < VTD_PAGE_SIZE << level_to_offset_bits(level))
@@ -4077,7 +4141,7 @@ static size_t intel_iommu_unmap(struct iommu_domain *domain,
 	start_pfn = iova >> VTD_PAGE_SHIFT;
 	last_pfn = (iova + size - 1) >> VTD_PAGE_SHIFT;
 
-	if (pkvm_enabled()) {
+	if (pkvm_enabled() && !domain_pkvm_nested(dmar_domain)) {
 		int ret = pkvm_domain_unmap(dmar_domain, start_pfn, last_pfn);
 
 		if (ret)
@@ -4086,7 +4150,7 @@ static size_t intel_iommu_unmap(struct iommu_domain *domain,
 		return size;
 	}
 
-	domain_unmap(dmar_domain, start_pfn, last_pfn, &gather->freelist);
+	domain_unmap(dmar_domain, start_pfn, last_pfn, &freelist);
 
 	if (dmar_domain->max_addr == iova + size)
 		dmar_domain->max_addr = iova;
@@ -4097,6 +4161,14 @@ static size_t intel_iommu_unmap(struct iommu_domain *domain,
 	 */
 	if (!iommu_iotlb_gather_queued(gather))
 		iommu_iotlb_gather_add_page(domain, gather, iova, size);
+
+	/*
+	 * iommu_iotlb_gather_add_page() may have synced, which frees
+	 * gather->freelist. Hand this range's page tables over only after
+	 * that call. A queued gather frees them from the flush queue
+	 * instead.
+	 */
+	iommu_pages_list_splice(&freelist, &gather->freelist);
 
 	return size;
 }
@@ -4115,17 +4187,9 @@ static size_t intel_iommu_unmap_pages(struct iommu_domain *domain,
 static void intel_iommu_tlb_sync(struct iommu_domain *domain,
 				 struct iommu_iotlb_gather *gather)
 {
-	/*
-	 * pKVM unconditionally performs the flush on unmap to close a security
-	 * gap where device will be able to read contents of a donated page which
-	 * was previously mapped for dma and then unmapped but iotlb not yet
-	 * flushed.
-	 * So, since pKVM already flushed the iotlb, don't bother doing it here.
-	 */
-	if (!pkvm_enabled())
-		cache_tag_flush_range(to_dmar_domain(domain), gather->start,
-				      gather->end,
-				      iommu_pages_list_empty(&gather->freelist));
+	cache_tag_flush_range(to_dmar_domain(domain), gather->start,
+			      gather->end,
+			      iommu_pages_list_empty(&gather->freelist));
 	iommu_put_pages_list(&gather->freelist);
 }
 
@@ -4139,7 +4203,7 @@ static phys_addr_t intel_iommu_iova_to_phys(struct iommu_domain *domain,
 
 	pte = pfn_to_dma_pte(dmar_domain, iova >> VTD_PAGE_SHIFT, &level,
 			     GFP_ATOMIC);
-	if (pte && dma_pte_present(pte))
+	if (!IS_ERR(pte) && dma_pte_present(pte))
 		phys = dma_pte_addr(pte) +
 			(iova & (BIT_MASK(level_to_offset_bits(level) +
 						VTD_PAGE_SHIFT) - 1));
@@ -4252,6 +4316,7 @@ static struct iommu_device *intel_iommu_probe_device(struct device *dev)
 
 	info->dev = dev;
 	info->iommu = iommu;
+	RB_CLEAR_NODE(&info->node);
 	if (dev_is_pci(dev)) {
 		if (ecap_dev_iotlb_support(iommu->ecap) &&
 		    pci_ats_supported(pdev) &&
@@ -4310,6 +4375,7 @@ static struct iommu_device *intel_iommu_probe_device(struct device *dev)
 
 	return &iommu->iommu;
 free_table:
+	intel_pasid_teardown_sm_context(dev);
 	intel_pasid_free_table(dev);
 clear_rbtree:
 	device_rbtree_remove(info);
@@ -4510,6 +4576,14 @@ static int intel_iommu_iotlb_sync_map(struct iommu_domain *domain,
 {
 	struct dmar_domain *dmar_domain = to_dmar_domain(domain);
 
+	/*
+	 * Host controls first level page table in pKVM's nested mode, but since pKVM
+	 * assumes !rwbf_required(), iotlb_sync on map is not required and not supported.
+	 */
+	if (WARN_ON_ONCE(domain_pkvm_nested(dmar_domain) &&
+			 dmar_domain->iotlb_sync_map))
+		return -EOPNOTSUPP;
+
 	/* pKVM performs iotlb flush after map if required */
 	if (!pkvm_enabled() && dmar_domain->iotlb_sync_map)
 		cache_tag_flush_range_np(dmar_domain, iova, iova + size - 1);
@@ -4529,8 +4603,8 @@ void domain_remove_dev_pasid(struct iommu_domain *domain,
 	if (!domain)
 		return;
 
-	/* Identity domain has no meta data for pasid. */
-	if (domain->type == IOMMU_DOMAIN_IDENTITY)
+	/* Identity domain and blocked domain have no meta data for pasid. */
+	if (domain->type == IOMMU_DOMAIN_IDENTITY || domain->type == IOMMU_DOMAIN_BLOCKED)
 		return;
 
 	dmar_domain = to_dmar_domain(domain);
@@ -4544,12 +4618,13 @@ void domain_remove_dev_pasid(struct iommu_domain *domain,
 	}
 	spin_unlock_irqrestore(&dmar_domain->lock, flags);
 
+	if (WARN_ON_ONCE(!dev_pasid))
+		return;
+
 	cache_tag_unassign_domain(dmar_domain, dev, pasid);
 	domain_detach_iommu(dmar_domain, iommu);
-	if (!WARN_ON_ONCE(!dev_pasid)) {
-		intel_iommu_debugfs_remove_dev_pasid(dev_pasid);
-		kfree(dev_pasid);
-	}
+	intel_iommu_debugfs_remove_dev_pasid(dev_pasid);
+	kfree(dev_pasid);
 }
 
 static int blocking_domain_set_dev_pasid(struct iommu_domain *domain,
@@ -4790,7 +4865,7 @@ static int intel_iommu_read_and_clear_dirty(struct iommu_domain *domain,
 		pte = pfn_to_dma_pte(dmar_domain, iova >> VTD_PAGE_SHIFT, &lvl,
 				     GFP_ATOMIC);
 		pgsize = level_size(lvl) << VTD_PAGE_SHIFT;
-		if (!pte || !dma_pte_present(pte)) {
+		if (IS_ERR(pte) || !dma_pte_present(pte)) {
 			iova += pgsize;
 			continue;
 		}
@@ -4995,6 +5070,9 @@ static void quirk_iommu_igfx(struct pci_dev *dev)
 	pci_info(dev, "Disabling IOMMU for graphics on this chipset\n");
 	disable_igfx_iommu = 1;
 }
+
+/* Q35 integrated gfx dmar support is totally busted. */
+DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x29b2, quirk_iommu_igfx);
 
 /* G4x/GM45 integrated gfx dmar support is totally busted. */
 DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x2a40, quirk_iommu_igfx);

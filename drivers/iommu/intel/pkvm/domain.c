@@ -4,8 +4,10 @@
 
 #include <linux/hashtable.h>
 #include <asm/pkvm_spinlock.h>
+#include "pkvm.h"
 #include "pkvm/debug.h"
 #include "pkvm/memory.h"
+#include "pkvm/vmx/ept.h"
 #include "../iommu.h"
 
 /*
@@ -16,6 +18,13 @@ static DEFINE_HASHTABLE(iommu_domain_hasht, 8);
 static DECLARE_BITMAP(iommu_domains_bitmap, MAX_IOMMU_DOMAIN_NUM);
 static struct dmar_domain iommu_domains[MAX_IOMMU_DOMAIN_NUM];
 static DEFINE_PKVM_SPINLOCK(iommu_domain_lock);
+
+/*
+ * Passthrough domain for implementing passthrough (identity) mode for the host,
+ * signified by the default DID (FLPT_DEFAULT_DID). A real passthrough mode
+ * (no translation) would allow devices to access all physical memory. So model
+ * passthrough mode as a second-stage domain backed by the host EPT instead.
+ */
 struct dmar_domain pt_domain;
 
 void init_pt_domain(void)
@@ -23,6 +32,8 @@ void init_pt_domain(void)
 	INIT_LIST_HEAD(&pt_domain.cache_tags);
 	pkvm_spin_lock_init(&pt_domain.cache_lock);
 	pt_domain.qi_batch = &pt_domain._qi_batch;
+	pt_domain.pgd = __pkvm_va(pkvm_host_ept_root());
+	pt_domain.agaw = level_to_agaw(pkvm_host_ept_level());
 }
 
 static struct dmar_domain *__pkvm_get_iommu_domain_locked(void *pgd, bool inc_ref)
@@ -42,7 +53,7 @@ static struct dmar_domain *__pkvm_get_iommu_domain_locked(void *pgd, bool inc_re
 	return NULL;
 }
 
-struct dmar_domain *pkvm_get_iommu_domain(void *pgd)
+static struct dmar_domain *__pkvm_get_iommu_domain(void *pgd)
 {
 	struct dmar_domain *domain;
 
@@ -55,83 +66,101 @@ struct dmar_domain *pkvm_get_iommu_domain(void *pgd)
 
 /*
  * Retrieve the domain without incrementing refcount.
- * This api is useful when there is a refcount on the domain
- * and refcount is guaranteed to be not dropped.
+ * This is useful when there is a refcount on the domain which is guaranteed
+ * to be >1 (at least one reference).
  */
-struct dmar_domain *pkvm_get_iommu_domain_noref(void *pgd)
+static struct dmar_domain *__pkvm_get_iommu_domain_noref(void *pgd)
 {
 	struct dmar_domain *domain;
 
 	pkvm_spin_lock(&iommu_domain_lock);
 	domain = __pkvm_get_iommu_domain_locked(pgd, false);
+	/*
+	 * pgd passed in here is derived from a valid context/pasid entry.
+	 * Hence it's a pKVM bug if this pgd can't resolve to a domain.
+	 */
+	BUG_ON(!domain || atomic_read(&domain->refcount) <= 1);
 	pkvm_spin_unlock(&iommu_domain_lock);
 
 	return domain;
 }
 
-void pkvm_put_iommu_domain(struct dmar_domain *domain)
+/*
+ * Check the domain properties that affect how an IOMMU walks and caches the
+ * domain page tables. A domain may be shared by multiple IOMMUs, but only if
+ * each IOMMU is compatible with the properties selected at allocation time.
+ */
+static bool iommu_domain_compatible(struct intel_iommu *iommu,
+				    struct dmar_domain *domain)
 {
-	WARN_ON_ONCE(atomic_dec_if_positive(&domain->refcount) <= 0);
+	int addr_width;
+
+	if (domain->use_first_level) {
+		if (!sm_supported(iommu) || !ecap_flts(iommu->ecap))
+			return false;
+
+		if ((domain->domain.type == IOMMU_DOMAIN_NESTED) !=
+		    pkvm_nested_enabled(iommu))
+			return false;
+	} else {
+		if (sm_supported(iommu) && !ecap_slts(iommu->ecap))
+			return false;
+
+		if (cap_caching_mode(iommu->cap) && !domain->iotlb_sync_map)
+			return false;
+	}
+
+	if (domain->iommu_superpage >
+	    iommu_superpage_capability(iommu, domain->use_first_level))
+		return false;
+
+	if (domain->iommu_coherency !=
+	    iommu_paging_structure_coherency(iommu))
+		return false;
+
+	addr_width = agaw_to_width(iommu->agaw);
+	if (addr_width > cap_mgaw(iommu->cap))
+		addr_width = cap_mgaw(iommu->cap);
+	if (domain->gaw > addr_width || domain->agaw > iommu->agaw)
+		return false;
+
+	return true;
 }
 
-int pkvm_get_domain_cache_tag_assign(void *pgd, int did, u32 pasid,
-				     struct device_domain_info *info)
+struct dmar_domain *pkvm_get_iommu_domain(void *pgd, u16 did,
+					  struct intel_iommu *iommu)
 {
-	struct pkvm_device dev = { .info = info };
 	struct dmar_domain *domain;
-	int ret;
 
 	if (did == FLPT_DEFAULT_DID)
-		return cache_tag_assign_domain(&pt_domain, did, &dev, pasid);
+		return &pt_domain;
 
-	domain = pkvm_get_iommu_domain(pgd);
-	if (!domain) {
-		pkvm_err("%s: Failed to locate domain with pgd: %p\n",
-			 __func__, pgd);
-		return -EFAULT;
-	}
+	domain = __pkvm_get_iommu_domain(pgd);
 
-	ret = cache_tag_assign_domain(domain, did, &dev, pasid);
-	if (ret) {
+	if (domain && !iommu_domain_compatible(iommu, domain)) {
+		pkvm_err("%s: domain[pgd:%p] is incompatible with iommu%d\n",
+			 __func__, pgd, iommu->seq_id);
 		pkvm_put_iommu_domain(domain);
-		return ret;
+		domain = NULL;
 	}
-	return 0;
+
+	return domain;
 }
 
-void pkvm_put_domain_cache_tag_unassign(void *pgd, int did, u32 pasid,
-					struct device_domain_info *info)
+struct dmar_domain *pkvm_get_iommu_domain_noref(void *pgd, u16 did)
 {
-	struct pkvm_device dev = { .info = info };
-	struct dmar_domain *domain;
+	if (did == FLPT_DEFAULT_DID)
+		return &pt_domain;
 
-	if (did == FLPT_DEFAULT_DID) {
-		cache_tag_unassign_domain(&pt_domain, did, &dev, pasid);
+	return __pkvm_get_iommu_domain_noref(pgd);
+}
+
+void pkvm_put_iommu_domain(struct dmar_domain *domain)
+{
+	if (domain == &pt_domain)
 		return;
-	}
 
-	domain = pkvm_get_iommu_domain_noref(pgd);
-	BUG_ON(!domain);
-
-	cache_tag_unassign_domain(domain, did, &dev, pasid);
-	pkvm_put_iommu_domain(domain);
-}
-
-static void *admit_host_domain_page(void *arg)
-{
-	struct pkvm_memcache *host_mc = (struct pkvm_memcache *)arg;
-	void *page;
-
-	page = pop_pkvm_memcache_page(host_mc, pkvm_host_gpa_to_virt);
-	if (!page)
-		return NULL;
-
-	if (WARN_ON(pkvm_host_donate_hyp_share_ro(__pkvm_pa(page), VTD_PAGE_SIZE, true))) {
-		push_pkvm_memcache_page(host_mc, page, pkvm_virt_to_host_gpa);
-		return NULL;
-	}
-
-	return page;
+	WARN_ON_ONCE(atomic_dec_if_positive(&domain->refcount) <= 0);
 }
 
 static int refill_domain_memcache(struct dmar_domain *domain,
@@ -148,9 +177,8 @@ static int refill_domain_memcache(struct dmar_domain *domain,
 	 * provides a memcache if the hypervisor's memcache doesn't already
 	 * have enough pages.
 	 */
-	min_pages = mc->count + host_mc->count;
-	return topup_pkvm_memcache(mc, min_pages, admit_host_domain_page,
-				   pkvm_virt_to_phys, host_mc);
+	min_pages = mc->count + READ_ONCE(host_mc->count);
+	return pkvm_refill_memcache(mc, min_pages, host_mc);
 }
 
 static void free_domain_memcache(struct dmar_domain *domain,
@@ -166,30 +194,52 @@ static void free_domain_memcache(struct dmar_domain *domain,
 	}
 }
 
-int pkvm_free_iommu_domain(struct dmar_domain *domain, struct pkvm_memcache *teardown_mc)
+int pkvm_free_iommu_domain(u64 pgd_gpa, struct pkvm_memcache *teardown_mc)
 {
+	void *pgd = pkvm_host_gpa_to_virt(pgd_gpa);
+	struct dmar_domain *domain;
+
+	pkvm_spin_lock(&iommu_domain_lock);
+
+	domain = __pkvm_get_iommu_domain_locked(pgd, false);
+	if (!domain) {
+		pkvm_spin_unlock(&iommu_domain_lock);
+		pkvm_err("%s: no domain exist for pgd: %p\n", __func__, pgd);
+		return -EINVAL;
+	}
+
 	if (atomic_cmpxchg(&domain->refcount, 1, 0) != 1) {
 		pkvm_err("%s: domain[pgd:%p] has users, refcount %d\n",
 			 __func__, domain->pgd, atomic_read(&domain->refcount));
+		pkvm_spin_unlock(&iommu_domain_lock);
 		return -EBUSY;
 	}
 
-	/* Unmap any remaining mappings. */
-	domain_unmap(domain, 0, DOMAIN_MAX_PFN(domain->gaw), NULL);
-	free_domain_memcache(domain, teardown_mc);
 	/*
-	 * pgd was not allocated through memcache, but its safe to return to
-	 * memcache as the teardown mc frees it the same way host driver frees
-	 * the pages.
+	 * Remove the domain from the hash list while still holding the lock,
+	 * to prevent someone else from getting this domain while freeing it.
 	 */
-	push_pkvm_memcache_page(teardown_mc, domain->pgd, pkvm_virt_to_host_gpa);
-	pkvm_hyp_donate_host(__pkvm_pa(domain->pgd), VTD_PAGE_SIZE, false);
+	hash_del(&domain->hnode);
+
+	pkvm_spin_unlock(&iommu_domain_lock);
+
+	if (domain->domain.type != IOMMU_DOMAIN_NESTED) {
+		/* Unmap any remaining mappings. */
+		domain_unmap(domain, 0, DOMAIN_MAX_PFN(domain->gaw), NULL);
+		free_domain_memcache(domain, teardown_mc);
+		/*
+		 * pgd was not allocated through memcache, but its safe to return to
+		 * memcache as the teardown mc frees it the same way host driver frees
+		 * the pages.
+		 */
+		push_pkvm_memcache_page(teardown_mc, domain->pgd, pkvm_virt_to_host_gpa);
+		pkvm_hyp_donate_host(__pkvm_pa(domain->pgd), VTD_PAGE_SIZE, false);
+	}
 
 	pkvm_dbg("%s: freeing domain[pgd: %p], freed pages: %lu\n",
 		 __func__, domain->pgd, teardown_mc->count);
 
 	pkvm_spin_lock(&iommu_domain_lock);
-	hash_del(&domain->hnode);
 	__clear_bit(domain->index, iommu_domains_bitmap);
 	memset(domain, 0, sizeof(struct dmar_domain));
 	pkvm_spin_unlock(&iommu_domain_lock);
@@ -226,6 +276,12 @@ struct dmar_domain *pkvm_alloc_iommu_domain(struct alloc_domain_data *data,
 		domain->max_addr = data->max_addr;
 		domain->index = index;
 		domain->qi_batch = &domain->_qi_batch;
+		if (data->pkvm_nested) {
+			domain->domain.type = IOMMU_DOMAIN_NESTED;
+			domain->s2_domain = &pt_domain;
+			domain->s1_cfg.pgtbl_addr = pkvm_host_gpa_to_phys(data->pgd_gpa);
+			domain->s1_cfg.addr_width = agaw_to_width(domain->agaw);
+		}
 		atomic_set(&domain->refcount, 1);
 		pkvm_spin_lock_init(&domain->lock);
 		pkvm_spin_lock_init(&domain->cache_lock);
@@ -257,11 +313,18 @@ static int iommu_domain_map(struct domain_map_data *data)
 	if (check_add_overflow(phys, size, &end))
 		return -EINVAL;
 
-	domain = pkvm_get_iommu_domain(pkvm_host_gpa_to_virt(data->pgd_gpa));
+	domain = __pkvm_get_iommu_domain(pkvm_host_gpa_to_virt(data->pgd_gpa));
 	if (!domain) {
 		pkvm_err("%s: failed to get the domain [pgd:%llx]\n",
 			 __func__, data->pgd_gpa);
 		return -EINVAL;
+	}
+
+	if (domain->domain.type == IOMMU_DOMAIN_NESTED) {
+		pkvm_err("%s: map not supported for nested domain [pgd:%llx]\n",
+			 __func__, data->pgd_gpa);
+		ret = -EINVAL;
+		goto out_put_domain;
 	}
 
 	pkvm_spin_lock(&domain->lock);
@@ -283,6 +346,7 @@ static int iommu_domain_map(struct domain_map_data *data)
 
 out_unlock:
 	pkvm_spin_unlock(&domain->lock);
+out_put_domain:
 	pkvm_put_iommu_domain(domain);
 
 	return ret;
@@ -299,18 +363,65 @@ int pkvm_iommu_domain_map(struct domain_map_data *in, struct domain_map_data *ou
 int pkvm_iommu_domain_unmap(u64 pgd_gpa, u64 start_pfn, u64 last_pfn)
 {
 	struct dmar_domain *domain;
+	int ret = 0;
 
-	domain = pkvm_get_iommu_domain(pkvm_host_gpa_to_virt(pgd_gpa));
+	domain = __pkvm_get_iommu_domain(pkvm_host_gpa_to_virt(pgd_gpa));
 	if (!domain) {
 		pkvm_err("%s, failed to get the domain [pgd:%llx]\n",
 			 __func__, pgd_gpa);
 		return -EINVAL;
 	}
 
+	if (domain->domain.type == IOMMU_DOMAIN_NESTED) {
+		pkvm_err("%s: unmap not supported for nested domain [pgd:%llx]\n",
+			 __func__, pgd_gpa);
+		ret = -EINVAL;
+		goto out_put_domain;
+	}
+
 	pkvm_spin_lock(&domain->lock);
 	domain_unmap(domain, start_pfn, last_pfn, NULL);
 	pkvm_spin_unlock(&domain->lock);
 
+out_put_domain:
+	pkvm_put_iommu_domain(domain);
+
+	return ret;
+}
+
+/* Flush IOMMU caches for the domain identified by the given pgd_gpa. */
+int pkvm_iommu_domain_flush(u64 pgd_gpa, u64 start, u64 last, bool ih)
+{
+	struct dmar_domain *domain;
+
+	if (start > last) {
+		pkvm_err("%s: invalid flush range [%llx, %llx]\n",
+			 __func__, start, last);
+		return -EINVAL;
+	}
+
+	domain = __pkvm_get_iommu_domain(pkvm_host_gpa_to_virt(pgd_gpa));
+	if (!domain) {
+		pkvm_err("%s, failed to get the domain [pgd:%llx]\n",
+			 __func__, pgd_gpa);
+		return -EINVAL;
+	}
+
+	/*
+	 * Guard against integer overflow and shift-by-64 UB on huge ranges in
+	 * calculate_psi_aligned_address() and qi_desc_piotlb(). With newer
+	 * kernels this check is not needed anymore, since commits e36ee89679f4
+	 * ("iommu/vt-d: Pass size_order to qi_desc_piotlb() not npages") and
+	 * 9785df3fd670 ("iommu/vt-d: Simplify calculate_psi_aligned_address()").
+	 */
+	if (last > domain->max_addr && !(start == 0 && last == ULONG_MAX)) {
+		pkvm_err("%s: invalid flush range [%llx, %llx] for domain [pgd:%llx, max_addr:%llx]\n",
+			 __func__, start, last, pgd_gpa, domain->max_addr);
+		pkvm_put_iommu_domain(domain);
+		return -EINVAL;
+	}
+
+	cache_tag_flush_range(domain, start, last, ih);
 	pkvm_put_iommu_domain(domain);
 
 	return 0;

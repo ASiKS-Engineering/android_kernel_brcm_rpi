@@ -21,6 +21,8 @@
 #include <linux/of.h>
 #include <linux/suspend.h>
 
+#include <trace/hooks/thermal.h>
+
 #define CREATE_TRACE_POINTS
 #include "thermal_trace.h"
 
@@ -964,6 +966,8 @@ static void thermal_release(struct device *dev)
 		     sizeof("thermal_zone") - 1)) {
 		tz = to_thermal_zone(dev);
 		thermal_zone_destroy_device_groups(tz);
+		thermal_set_governor(tz, NULL);
+		ida_destroy(&tz->ida);
 		mutex_destroy(&tz->lock);
 		complete(&tz->removal);
 	} else if (!strncmp(dev_name(dev), "cooling_device",
@@ -1448,6 +1452,7 @@ static int thermal_zone_init_governor(struct thermal_zone_device *tz)
 static void thermal_zone_init_complete(struct thermal_zone_device *tz)
 {
 	struct thermal_cooling_device *cdev;
+	int irq_wakeable = 0;
 
 	guard(mutex)(&thermal_list_lock);
 
@@ -1465,8 +1470,11 @@ static void thermal_zone_init_complete(struct thermal_zone_device *tz)
 	 * new thermal zone needs to be marked as suspended because
 	 * thermal_pm_notify() has run already.
 	 */
-	if (thermal_pm_suspended)
-		tz->state |= TZ_STATE_FLAG_SUSPENDED;
+	if (thermal_pm_suspended) {
+		trace_android_vh_thermal_pm_notify_suspend(tz, &irq_wakeable);
+		if (!irq_wakeable)
+			tz->state |= TZ_STATE_FLAG_SUSPENDED;
+	}
 
 	__thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 }
@@ -1607,8 +1615,10 @@ thermal_zone_device_register_with_trips(const char *type,
 	/* sys I/F */
 	/* Add nodes that are always present via .groups */
 	result = thermal_zone_create_device_groups(tz);
-	if (result)
+	if (result) {
+		thermal_set_governor(tz, NULL);
 		goto remove_id;
+	}
 
 	result = device_register(&tz->device);
 	if (result)
@@ -1721,12 +1731,8 @@ void thermal_zone_device_unregister(struct thermal_zone_device *tz)
 
 	cancel_delayed_work_sync(&tz->poll_queue);
 
-	thermal_set_governor(tz, NULL);
-
 	thermal_thresholds_exit(tz);
 	thermal_remove_hwmon_sysfs(tz);
-	ida_free(&thermal_tz_ida, tz->id);
-	ida_destroy(&tz->ida);
 
 	device_del(&tz->device);
 	put_device(&tz->device);
@@ -1734,6 +1740,9 @@ void thermal_zone_device_unregister(struct thermal_zone_device *tz)
 	thermal_notify_tz_delete(tz);
 
 	wait_for_completion(&tz->removal);
+
+	ida_free(&thermal_tz_ida, tz->id);
+
 	kfree(tz->tzp);
 	kfree(tz);
 }
@@ -1822,13 +1831,19 @@ static void thermal_zone_pm_prepare(struct thermal_zone_device *tz)
 static void thermal_pm_notify_prepare(void)
 {
 	struct thermal_zone_device *tz;
+	int irq_wakeable = 0;
 
 	guard(mutex)(&thermal_list_lock);
 
 	thermal_pm_suspended = true;
 
-	list_for_each_entry(tz, &thermal_tz_list, node)
+	list_for_each_entry(tz, &thermal_tz_list, node) {
+		trace_android_vh_thermal_pm_notify_suspend(tz, &irq_wakeable);
+		if (irq_wakeable)
+			continue;
+
 		thermal_zone_pm_prepare(tz);
+	}
 }
 
 static void thermal_zone_pm_complete(struct thermal_zone_device *tz)
@@ -1850,13 +1865,19 @@ static void thermal_zone_pm_complete(struct thermal_zone_device *tz)
 static void thermal_pm_notify_complete(void)
 {
 	struct thermal_zone_device *tz;
+	int irq_wakeable = 0;
 
 	guard(mutex)(&thermal_list_lock);
 
 	thermal_pm_suspended = false;
 
-	list_for_each_entry(tz, &thermal_tz_list, node)
+	list_for_each_entry(tz, &thermal_tz_list, node) {
+		trace_android_vh_thermal_pm_notify_suspend(tz, &irq_wakeable);
+		if (irq_wakeable)
+			continue;
+
 		thermal_zone_pm_complete(tz);
+	}
 }
 
 static int thermal_pm_notify(struct notifier_block *nb,

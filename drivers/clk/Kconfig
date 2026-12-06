@@ -33,6 +33,17 @@ menuconfig COMMON_CLK
 
 if COMMON_CLK
 
+config CLK_HOG
+	tristate "Clock hog driver"
+	depends on OF
+	help
+	  A trivial driver, modelled on the gpio-hog concept, for a device
+	  tree node whose only job is to claim, configure (via the standard
+	  assigned-clocks properties) and enable one or more clocks, keeping
+	  them running for as long as the node is bound. Useful for holding
+	  a clock output (such as a GPCLK routed to a GPIO pin) enabled when
+	  there is no other consumer driver to do it.
+
 config COMMON_CLK_WM831X
 	tristate "Clock driver for WM831x/2x PMICs"
 	depends on MFD_WM831X
@@ -90,6 +101,7 @@ config COMMON_CLK_RK808
 config COMMON_CLK_RP1
 	tristate "Raspberry Pi RP1-based clock support"
 	depends on MISC_RP1 || MFD_RP1 || COMPILE_TEST
+	select REGMAP_MMIO
 	default MISC_RP1
 	help
 	  Enable common clock framework support for Raspberry Pi RP1.

@@ -70,27 +70,36 @@ static phys_addr_t stage2_range_addr_end(phys_addr_t addr, phys_addr_t end)
  * long will also starve other vCPUs. We have to also make sure that the page
  * tables are not freed while we released the lock.
  */
-static int stage2_apply_range(struct kvm_s2_mmu *mmu, phys_addr_t addr,
+static int stage2_apply_range(struct kvm_s2_mmu *mmu, phys_addr_t start,
 			      phys_addr_t end,
 			      int (*fn)(struct kvm_pgtable *, u64, u64),
 			      bool resched)
 {
 	struct kvm *kvm = kvm_s2_mmu_to_kvm(mmu);
+	bool lock_dropped = false;
+	phys_addr_t addr = start;
 	int ret;
 	u64 next;
 
 	do {
 		struct kvm_pgtable *pgt = mmu->pgt;
+		/*
+		 * We may be raced on PGT teardown when we release the
+		 * kvm->mmu_lock. That's fine as the PGT is legitimately no
+		 * longer present.
+		 */
 		if (!pgt)
-			return -EINVAL;
+			return lock_dropped ? 0 : -EINVAL;
 
 		next = stage2_range_addr_end(addr, end);
 		ret = fn(pgt, addr, next - addr);
 		if (ret)
 			break;
 
-		if (resched && next != end)
+		if (resched && next != end) {
 			cond_resched_rwlock_write(&kvm->mmu_lock);
+			lock_dropped = true;
+		}
 	} while (addr = next, addr != end);
 
 	return ret;
@@ -1177,6 +1186,7 @@ int topup_hyp_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages,
 	return __topup_hyp_memcache(mc, min_pages, hyp_mc_alloc_fn,
 				    kvm_host_pa, mc, order);
 }
+EXPORT_SYMBOL(topup_hyp_memcache);
 
 int topup_hyp_memcache_gfp(struct kvm_hyp_memcache *mc, unsigned long min_pages,
 			   unsigned long order, gfp_t gfp)
@@ -1458,31 +1468,10 @@ transparent_hugepage_adjust(struct kvm *kvm, struct kvm_memory_slot *memslot,
 	return PAGE_SIZE;
 }
 
-static int get_vma_page_shift(struct vm_area_struct *vma, unsigned long hva)
+static int get_vma_page_shift(struct vm_area_struct *vma)
 {
-	unsigned long pa;
-
-	if (is_vm_hugetlb_page(vma) && !(vma->vm_flags & VM_PFNMAP))
+	if (is_vm_hugetlb_page(vma))
 		return huge_page_shift(hstate_vma(vma));
-
-	if (!(vma->vm_flags & VM_PFNMAP))
-		return PAGE_SHIFT;
-
-	VM_BUG_ON(is_vm_hugetlb_page(vma));
-
-	pa = (vma->vm_pgoff << PAGE_SHIFT) + (hva - vma->vm_start);
-
-#ifndef __PAGETABLE_PMD_FOLDED
-	if ((hva & (PUD_SIZE - 1)) == (pa & (PUD_SIZE - 1)) &&
-	    ALIGN_DOWN(hva, PUD_SIZE) >= vma->vm_start &&
-	    ALIGN(hva, PUD_SIZE) <= vma->vm_end)
-		return PUD_SHIFT;
-#endif
-
-	if ((hva & (PMD_SIZE - 1)) == (pa & (PMD_SIZE - 1)) &&
-	    ALIGN_DOWN(hva, PMD_SIZE) >= vma->vm_start &&
-	    ALIGN(hva, PMD_SIZE) <= vma->vm_end)
-		return PMD_SHIFT;
 
 	return PAGE_SHIFT;
 }
@@ -1504,6 +1493,11 @@ static void sanitise_mte_tags(struct kvm *kvm, kvm_pfn_t pfn,
 
 	if (!kvm_has_mte(kvm))
 		return;
+
+	if (is_zero_pfn(pfn)) {
+		WARN_ON_ONCE(nr_pages != 1);
+		return;
+	}
 
 	if (folio_test_hugetlb(folio)) {
 		/* Hugetlb has MTE flags set on head page only */
@@ -1734,13 +1728,12 @@ static int __pkvm_pin_user_pages(struct kvm *kvm, struct kvm_memory_slot *memslo
 	long ret;
 	int p;
 
-	pages = kmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
+	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
 		return -ENOMEM;
 
-	mmap_read_lock(mm);
+	mmap_assert_locked(mm);
 	ret = pin_user_pages(hva, nr_pages, flags, pages);
-	mmap_read_unlock(mm);
 
 	if (ret == -EHWPOISON) {
 		kvm_send_hwpoison_signal(hva, PAGE_SHIFT);
@@ -1785,15 +1778,17 @@ static int __pkvm_pin_user_pages(struct kvm *kvm, struct kvm_memory_slot *memslo
 err_unpin_pages:
 	unpin_user_pages(pages, nr_pages);
 err_free_pages:
-	kfree(pages);
+	kvfree(pages);
 	return ret;
 }
 
 static int __pkvm_mem_abort_dmabuf(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
-				   gfn_t gfn, u64 nr_pages, struct list_head *ppages)
+				   gfn_t gfn, long *__nr_pages, struct list_head *ppages)
 {
 	unsigned long hva = gfn_to_hva_memslot_prot(memslot, gfn, NULL);
+	long nr_ppages = 0, nr_pages = *__nr_pages;
 	struct kvm_pinned_page *ppage;
+	struct kvm *kvm = vcpu->kvm;
 	struct file *file;
 	struct page *page;
 	bool writable;
@@ -1802,13 +1797,21 @@ static int __pkvm_mem_abort_dmabuf(struct kvm_vcpu *vcpu, struct kvm_memory_slot
 	if (kvm_is_error_hva(hva))
 		return -EFAULT;
 
-	while (nr_pages--) {
-		file = NULL;
+	while (nr_pages) {
+		read_lock(&kvm->mmu_lock);
+		while (nr_pages && find_ppage(kvm, gfn << PAGE_SHIFT)) {
+			gfn++;
+			nr_pages--;
+		}
+		read_unlock(&kvm->mmu_lock);
+		if (!nr_pages)
+			break;
+
 		pfn = ___kvm_faultin_pfn(memslot, gfn, FOLL_WRITE, &writable, &page, &file);
-		if (is_error_pfn(pfn) || !pfn_is_map_memory(pfn))
+		if (is_error_pfn(pfn))
 			return -EFAULT;
 
-		if (!writable || !file || !is_dma_buf_file(file)) {
+		if (!pfn_is_map_memory(pfn) || !writable || !file || !is_dma_buf_file(file)) {
 			if (file)
 				fput(file);
 			kvm_release_page_clean(page);
@@ -1830,9 +1833,12 @@ static int __pkvm_mem_abort_dmabuf(struct kvm_vcpu *vcpu, struct kvm_memory_slot
 		ppage->slot = memslot;
 		list_add_tail(&ppage->list_node, ppages);
 
+		nr_ppages++;
 		gfn++;
-		hva += PAGE_SIZE;
+		nr_pages--;
 	}
+
+	*__nr_pages = nr_ppages;
 
 	return 0;
 }
@@ -2104,7 +2110,7 @@ static int pkvm_mem_abort_device(struct kvm_vcpu *vcpu, struct kvm_memory_slot *
 
 		device = !pfn_is_map_memory(pfn);
 		if (device) {
-			int ret = kvm_call_hyp_nvhe(__pkvm_host_map_guest_mmio, pfn, gfn);
+			int ret = kvm_call_refill_hyp_nvhe(__pkvm_host_map_guest_mmio, pfn, gfn);
 			/* Ignore EEXIST as we might have raced with another vCPU. */
 			if (ret && (ret != -EEXIST)) {
 				return ret;
@@ -2154,10 +2160,13 @@ static int pkvm_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t s
 	if (nr_pages < 0)
 		return nr_pages;
 
+	mmap_read_lock(mm);
 	ret = __pkvm_pin_user_pages(kvm, memslot, gfn, nr_pages, &pages);
 	if (ret == -EHWPOISON) {
+		mmap_read_unlock(mm);
 		return 0;
 	} else if (ret == -EREMOTEIO) {
+		mmap_read_unlock(mm);
 		/*
 		 * pKVM relies on pinning the page then getting the pfn from there to map it,
 		 * However, to avoid adding overhead on the hot path with checking pfn first,
@@ -2169,24 +2178,29 @@ static int pkvm_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t s
 		if (!ret)
 			return ret;
 
-		ret = __pkvm_mem_abort_dmabuf(vcpu, memslot, gfn, nr_pages, &ppages);
+		ret = __pkvm_mem_abort_dmabuf(vcpu, memslot, gfn, &nr_pages, &ppages);
 		if (ret)
-			goto free_pages;
-		goto topup;
+			goto free_ppages;
+		goto donation;
 	} else if (ret) {
+		mmap_read_unlock(mm);
 		return ret;
 	}
 
 	ret = __pkvm_pages_to_ppages(kvm, memslot, gfn, &nr_pages, pages, &ppages);
+	mmap_read_unlock(mm);
+
 	if (ret) {
 		unpin_user_pages(pages, nr_pages);
 		goto free_pages;
-	} else if (list_empty(&ppages)) {
+	}
+
+donation:
+	if (list_empty(&ppages)) {
 		ret = 0;
 		goto free_pages;
 	}
 
-topup:
 	ret = __pkvm_topup_stage2_memcache(vcpu, &ppages);
 	if (ret)
 		goto free_ppages;
@@ -2208,7 +2222,7 @@ free_ppages:
 		kfree(ppage);
 	}
 free_pages:
-	kfree(pages);
+	kvfree(pages);
 	return ret;
 }
 
@@ -2235,8 +2249,8 @@ int pkvm_mem_abort_range(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t si
 }
 
 /*
- * Splitting is only expected on the back of a relinquish guest HVC in the pKVM case, while
- * pkvm_pgtable_stage2_split() can be called with dirty logging.
+ * Splitting is expected on the back of a share or a relinquish guest HVC in the pKVM
+ * case, while pkvm_pgtable_stage2_split() can be called with dirty logging.
  */
 int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, size_t size)
 {
@@ -2244,6 +2258,7 @@ int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, size_t s
 	struct kvm_hyp_memcache *hyp_memcache = &vcpu->arch.stage2_mc;
 	struct kvm_pinned_page *ppage, *tmp;
 	struct kvm_memory_slot *memslot;
+	struct arm_smccc_res res = { };
 	struct kvm *kvm = vcpu->kvm;
 	int idx, p, ret, nr_pages;
 	struct page **pages;
@@ -2279,7 +2294,9 @@ int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, size_t s
 
 	idx = srcu_read_lock(&vcpu->kvm->srcu);
 	memslot = gfn_to_memslot(vcpu->kvm, gfn);
+	mmap_read_lock(current->mm);
 	ret = __pkvm_pin_user_pages(kvm, memslot, gfn, nr_pages, &pages);
+	mmap_read_unlock(current->mm);
 	if (ret)
 		goto unlock_srcu;
 
@@ -2295,7 +2312,21 @@ int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, size_t s
 		goto end;
 	}
 
-	ret = kvm_call_hyp_nvhe(__pkvm_host_split_guest, ipa >> PAGE_SHIFT, size);
+	/*
+	 * Ensure userspace has not remapped the HVA since the huge page was
+	 * donated; every newly pinned page's PFN (HPA) must match ppage.
+	 */
+	for (p = 0; p < nr_pages; p++) {
+		if (page_to_pfn(pages[p]) != ppage->pfn + 1 + p) {
+			ret = -EFAULT;
+			goto end;
+		}
+	}
+
+	arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(__pkvm_host_split_guest),
+			  ipa >> PAGE_SHIFT, size, &res);
+	WARN_ON(res.a0 != SMCCC_RET_SUCCESS);
+	ret = res.a1;
 	if (ret)
 		goto end;
 
@@ -2328,7 +2359,11 @@ end:
 
 	if (ret)
 		unpin_user_pages(pages, nr_pages);
-	kfree(pages);
+	kvfree(pages);
+
+	/* Servicing a hyp request allocates, so it must run outside the mmu_lock. */
+	if (ret && res.a1)
+		ret = __pkvm_handle_smccc_req(&res, NULL);
 
 unlock_srcu:
 	srcu_read_unlock(&vcpu->kvm->srcu, idx);
@@ -2402,10 +2437,6 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	if (ret)
 		return ret;
 
-	/*
-	 * Let's check if we will get back a huge page backed by hugetlbfs, or
-	 * get block mapping for device MMIO region.
-	 */
 	mmap_read_lock(current->mm);
 	vma = vma_lookup(current->mm, hva);
 	if (unlikely(!vma)) {
@@ -2417,7 +2448,7 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	if (force_pte)
 		vma_shift = PAGE_SHIFT;
 	else
-		vma_shift = get_vma_page_shift(vma, hva);
+		vma_shift = get_vma_page_shift(vma);
 
 	switch (vma_shift) {
 #ifndef __PAGETABLE_PMD_FOLDED
@@ -2533,16 +2564,6 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 			if (!kvm_supports_cacheable_pfnmap())
 				ret = -EFAULT;
 		} else {
-			/*
-			 * If the page was identified as device early by looking at
-			 * the VMA flags, vma_pagesize is already representing the
-			 * largest quantity we can map.  If instead it was mapped
-			 * via __kvm_faultin_pfn(), vma_pagesize is set to PAGE_SIZE
-			 * and must not be upgraded.
-			 *
-			 * In both cases, we don't let transparent_hugepage_adjust()
-			 * change things at the last minute.
-			 */
 			s2_force_noncacheable = true;
 		}
 	} else if (logging_active && !write_fault) {
@@ -2573,9 +2594,10 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 
 	/*
 	 * If we are not forced to use page mapping, check if we are
-	 * backed by a THP and thus use block mapping if possible.
+	 * backed by a huge stage-1 mapping and thus use block mapping if
+	 * possible.
 	 */
-	if (vma_pagesize == PAGE_SIZE && !(force_pte || s2_force_noncacheable)) {
+	if (vma_pagesize == PAGE_SIZE && !force_pte) {
 		if (fault_is_perm && fault_granule > PAGE_SIZE)
 			vma_pagesize = fault_granule;
 		else
@@ -3071,6 +3093,10 @@ int kvm_arch_prepare_memory_region(struct kvm *kvm,
 	if (kvm_slot_has_gmem(new) && !kvm_memslot_is_gmem_only(new))
 		return -EINVAL;
 
+	/* guest_memfd is incompatible with MTE. */
+	if (kvm_slot_has_gmem(new) && kvm_has_mte(kvm))
+		return -EINVAL;
+
 	hva = new->userspace_addr;
 	reg_end = hva + (new->npages << PAGE_SHIFT);
 
@@ -3135,10 +3161,6 @@ void kvm_arch_flush_shadow_memslot(struct kvm *kvm,
 {
 	gpa_t gpa = slot->base_gfn << PAGE_SHIFT;
 	phys_addr_t size = slot->npages << PAGE_SHIFT;
-
-	/* Stage-2 is managed by hyp in protected mode. */
-	if (is_protected_kvm_enabled())
-		return;
 
 	write_lock(&kvm->mmu_lock);
 	kvm_stage2_unmap_range(&kvm->arch.mmu, gpa, size, true);

@@ -209,11 +209,13 @@
   bt_info
   bt_to_errno
   bt_warn
+  bt_warn_ratelimited
   buffer_migrate_folio
   BUG_func
   build_skb
   bus_find_device
   bus_for_each_dev
+  bus_get_dev_root
   bus_register
   bus_register_notifier
   bus_unregister
@@ -333,6 +335,7 @@
   cppc_get_perf_caps
   cpu_bit_bitmap
   cpu_core_map
+  cpu_die_map
   cpufreq_cpu_get
   cpufreq_cpu_get_raw
   cpufreq_cpu_put
@@ -358,6 +361,7 @@
   cpu_sibling_map
   cpus_read_lock
   cpus_read_unlock
+  cpu_subsys
   crc16
   crc32_be
   crc32_le
@@ -448,6 +452,7 @@
   __dev_fwnode_const
   __dev_get_by_index
   dev_get_by_index
+  dev_get_by_name
   dev_get_regmap
   dev_get_stats
   dev_get_tstats64
@@ -516,6 +521,8 @@
   devm_gpiod_get
   devm_gpiod_get_index
   devm_gpiod_get_optional
+  devm_hwmon_device_register_with_groups
+  devm_hwmon_device_register_with_info
   devm_i2c_new_dummy_device
   devm_iio_device_alloc
   __devm_iio_device_register
@@ -592,6 +599,7 @@
   devres_destroy
   devres_find
   devres_free
+  dev_set_mtu
   dev_set_name
   dev_set_threaded
   dev_trans_start
@@ -995,6 +1003,7 @@
   drm_modeset_unlock
   drm_modeset_unlock_all
   drm_mode_vrefresh
+  drmm_release_action
   __drmm_workqueue_release
   drm_object_attach_property
   drm_object_property_set_value
@@ -1041,8 +1050,10 @@
   drm_probe_ddc
   drm_property_blob_get
   drm_property_blob_put
+  drm_property_create
   drm_property_create_blob
   drm_property_create_enum
+  drm_property_lookup_blob
   drm_property_replace_blob
   drm_puts
   __drm_puts_coredump
@@ -1137,6 +1148,7 @@
   file_write_and_wait_range
   _find_first_bit
   _find_first_zero_bit
+  find_font
   find_iova
   _find_last_bit
   _find_next_bit
@@ -1157,8 +1169,10 @@
   flush_delayed_work
   flush_work
   __flush_workqueue
+  folio_clear_dirty_for_io
   folio_end_read
   __folio_lock
+  folio_mark_accessed
   folio_mark_dirty
   __folio_put
   folio_unlock
@@ -1271,6 +1285,7 @@
   get_random_bytes
   get_random_u16
   get_random_u32
+  __get_random_u32_below
   get_random_u64
   get_random_u8
   get_tree_bdev
@@ -1376,7 +1391,9 @@
   hid_output_report
   hid_parse_report
   __hid_register_driver
+  __hid_report_raw_event
   hid_report_raw_event
+  hid_safe_input_report
   hid_unregister_driver
   hmm_range_fault
   hrtimer_active
@@ -1385,6 +1402,7 @@
   hrtimer_forward
   hrtimer_setup
   hrtimer_start_range_ns
+  hrtimer_try_to_cancel
   __hw_addr_init
   __hw_addr_sync
   __hw_addr_sync_dev
@@ -1936,11 +1954,14 @@
   neigh_destroy
   __netdev_alloc_frag_align
   __netdev_alloc_skb
+  netdev_core_stats_inc
   netdev_err
   netdev_info
   netdev_printk
   netdev_reset_tc
   netdev_rss_key_fill
+  netdev_rx_handler_register
+  netdev_rx_handler_unregister
   netdev_set_default_ethtool_ops
   netdev_set_num_tc
   netdev_set_tc_queue
@@ -2010,6 +2031,7 @@
   nvmem_cell_read
   nvmem_register
   nvmem_unregister
+  object_is_on_stack
   of_alias_get_id
   of_clk_add_hw_provider
   of_clk_del_provider
@@ -2020,6 +2042,7 @@
   of_device_is_compatible
   of_dma_controller_free
   of_dma_controller_register
+  of_find_node_opts_by_path
   of_find_property
   of_fwnode_ops
   of_get_child_by_name
@@ -2057,6 +2080,8 @@
   page_get_link
   page_is_ram
   page_offset_base
+  page_pinner_inited
+  __page_pinner_put_page
   page_pool_alloc_frag
   page_pool_create
   page_pool_destroy
@@ -2359,6 +2384,7 @@
   __put_user_1
   __put_user_4
   __put_user_8
+  pv_mmio
   pv_ops
   queue_delayed_work_on
   queue_limits_commit_update_frozen
@@ -2409,6 +2435,7 @@
   read_cache_page
   refcount_dec_and_lock
   refcount_warn_saturate
+  __refrigerator
   __ref_stack_chk_guard
   regcache_cache_bypass
   regcache_cache_only
@@ -2417,6 +2444,7 @@
   regcache_reg_cached
   regcache_sync
   regcache_sync_region
+  region_intersects
   register_acpi_notifier
   __register_blkdev
   __register_chrdev
@@ -2606,6 +2634,7 @@
   security_sock_graft
   seq_buf_printf
   seq_escape_mem
+  seq_hex_dump
   seq_lseek
   seq_open
   __seq_open_private
@@ -2638,13 +2667,19 @@
   setattr_prepare
   set_capacity
   set_default_d_op
+  set_disk_ro
+  set_freezable
+  set_memory_decrypted
+  set_memory_encrypted
   set_memory_uc
   set_memory_wb
   set_nlink
   set_normalized_timespec64
   set_page_dirty
+  set_pages_array_uc
   set_pages_array_wb
   set_pages_array_wc
+  set_pages_wb
   set_primary_fwnode
   sg_alloc_table
   sg_alloc_table_from_pages_segment
@@ -2664,6 +2699,9 @@
   __sg_page_iter_next
   __sg_page_iter_start
   sg_pcopy_from_buffer
+  shmem_read_folio_gfp
+  shmem_truncate_range
+  shmem_writeout
   shrinker_alloc
   shrinker_free
   shrinker_register
@@ -2832,6 +2870,8 @@
   snd_soc_acpi_intel_lnl_sdw_machines
   snd_soc_acpi_intel_mtl_machines
   snd_soc_acpi_intel_mtl_sdw_machines
+  snd_soc_acpi_intel_nvl_machines
+  snd_soc_acpi_intel_nvl_sdw_machines
   snd_soc_acpi_intel_ptl_machines
   snd_soc_acpi_intel_ptl_sdw_machines
   snd_soc_acpi_intel_rpl_machines
@@ -3006,6 +3046,7 @@
   stop_tty
   strcasecmp
   strchr
+  strchrnul
   strcmp
   strcpy
   strcspn
@@ -3039,6 +3080,7 @@
   syscon_node_to_regmap
   sysctl_fb_tunnels_only_for_init_net
   sysctl_vals
+  sysfs_add_file_to_group
   sysfs_bin_attr_simple_read
   sysfs_create_bin_file
   sysfs_create_file_ns
@@ -3224,6 +3266,7 @@
   ttm_lru_bulk_move_init
   ttm_lru_bulk_move_tail
   ttm_pool_alloc
+  ttm_pool_fini
   ttm_pool_free
   ttm_resource_fini
   ttm_resource_free
@@ -3265,6 +3308,7 @@
   typec_altmode_vdm
   typec_cable_altmode_enter
   typec_cable_altmode_exit
+  typec_cable_altmode_unsupported
   typec_cable_get
   typec_cable_is_active
   typec_cable_put
@@ -3502,29 +3546,53 @@
   v4l2_async_register_subdev_sensor
   v4l2_async_unregister_subdev
   v4l2_create_fwnode_links_to_pad
+  v4l2_ctrl_activate
+  v4l2_ctrl_add_handler
+  v4l2_ctrl_auto_cluster
+  v4l2_ctrl_cluster
+  v4l2_ctrl_g_ctrl
   __v4l2_ctrl_grab
   v4l2_ctrl_handler_free
   v4l2_ctrl_handler_init_class
   __v4l2_ctrl_handler_setup
+  v4l2_ctrl_handler_setup
+  v4l2_ctrl_log_status
+  __v4l2_ctrl_modify_dimensions
   __v4l2_ctrl_modify_range
   v4l2_ctrl_new_custom
   v4l2_ctrl_new_fwnode_properties
   v4l2_ctrl_new_int_menu
   v4l2_ctrl_new_std
+  v4l2_ctrl_new_std_menu
   v4l2_ctrl_new_std_menu_items
+  v4l2_ctrl_poll
+  v4l2_ctrl_request_complete
+  v4l2_ctrl_request_setup
   __v4l2_ctrl_s_ctrl
   __v4l2_ctrl_s_ctrl_int64
+  __v4l2_ctrl_s_ctrl_string
   v4l2_ctrl_subdev_log_status
   v4l2_ctrl_subdev_subscribe_event
+  v4l2_ctrl_subscribe_event
+  v4l2_detect_cvt
+  v4l2_detect_gtf
+  v4l2_device_put
   v4l2_device_register
   __v4l2_device_register_subdev
   __v4l2_device_register_subdev_nodes
   v4l2_device_unregister
   v4l2_device_unregister_subdev
+  v4l2_dv_timings_presets
+  v4l2_enum_dv_timings_cap
   v4l2_event_queue
   v4l2_event_subdev_unsubscribe
   v4l2_event_subscribe
+  v4l2_event_unsubscribe
+  v4l2_event_wake_all
+  v4l2_fh_is_singular
   v4l2_fh_open
+  v4l2_fh_release
+  v4l2_find_dv_timings_cap
   __v4l2_find_nearest_size_conditional
   v4l2_fwnode_device_parse
   v4l2_fwnode_endpoint_alloc_parse
@@ -3534,6 +3602,10 @@
   v4l2_get_link_freq
   v4l2_i2c_subdev_init
   v4l2_link_freq_to_bitmap
+  v4l2_match_dv_timings
+  v4l2_phys_addr_for_input
+  v4l2_phys_addr_validate
+  v4l2_src_change_event_subscribe
   v4l2_subdev_call_wrappers
   v4l2_subdev_cleanup
   v4l2_subdev_disable_streams
@@ -3553,28 +3625,37 @@
   __v4l2_subdev_state_get_format
   v4l2_subdev_state_get_opposite_stream_format
   v4l2_subdev_state_xlate_streams
+  v4l2_valid_dv_timings
   validate_usercopy_range
   __var_waitqueue
   vb2_buffer_done
+  vb2_dma_contig_memops
   vb2_dma_sg_memops
   vb2_fop_mmap
   vb2_fop_poll
+  vb2_fop_read
   vb2_fop_release
+  vb2_fop_write
   vb2_ioctl_create_bufs
   vb2_ioctl_dqbuf
   vb2_ioctl_expbuf
   vb2_ioctl_prepare_buf
   vb2_ioctl_qbuf
   vb2_ioctl_querybuf
+  vb2_ioctl_remove_bufs
   vb2_ioctl_reqbufs
   vb2_ioctl_streamoff
   vb2_ioctl_streamon
   vb2_plane_cookie
   vb2_plane_vaddr
   vb2_queue_change_type
+  vb2_queue_error
   vb2_queue_init
   vb2_queue_release
+  vb2_request_queue
+  vb2_request_validate
   vb2_video_unregister_device
+  vb2_vmalloc_memops
   vchan_dma_desc_free_list
   vchan_find_desc
   vchan_init
@@ -3645,6 +3726,7 @@
   woken_wake_function
   writeback_iter
   wrmsr_on_cpu
+  wrmsrq_on_cpu
   wrmsr_safe_on_cpu
   wrmsr_safe_regs_on_cpu
   wwan_create_port

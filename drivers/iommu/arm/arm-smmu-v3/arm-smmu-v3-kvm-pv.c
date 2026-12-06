@@ -226,8 +226,9 @@ static int kvm_arm_smmu_domain_finalize(struct kvm_arm_smmu_domain *kvm_smmu_dom
 	struct arm_smmu_device *smmu = master->smmu;
 	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
 	struct io_pgtable_cfg cfg;
+	size_t ias = (smmu->features & ARM_SMMU_FEAT_VAX) ? 52 : 48;
 
-	cfg.ias = smmu->ias;
+	cfg.ias = min_t(unsigned long, ias, VA_BITS);
 	cfg.oas = smmu->oas;
 	cfg.pgsize_bitmap = smmu->pgsize_bitmap;
 
@@ -542,7 +543,26 @@ static bool kvm_arm_smmu_validate_features(struct arm_smmu_device *smmu)
 
 static irqreturn_t kvm_arm_smmu_evt_handler(int irq, void *dev)
 {
-	return arm_smmu_evtq_common(irq, dev, arm_smmu_handle_event);
+	int ret;
+	irqreturn_t irq_ret;
+	struct arm_smmu_device *smmu = dev;
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+	bool has_pd = host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE;
+
+	if (has_pd) {
+		ret = pm_runtime_resume_and_get(smmu->dev);
+		if (ret < 0) {
+			dev_err(smmu->dev, "Failed to resume device: %d\n", ret);
+			return IRQ_NONE;
+		}
+	}
+
+	irq_ret = arm_smmu_evtq_common(irq, dev, arm_smmu_handle_event);
+
+	if (has_pd)
+		pm_runtime_put(smmu->dev);
+
+	return irq_ret;
 }
 
 static void kvm_arm_smmu_cmdq_err(struct arm_smmu_device *smmu)
@@ -553,7 +573,26 @@ static void kvm_arm_smmu_cmdq_err(struct arm_smmu_device *smmu)
 
 static irqreturn_t kvm_arm_smmu_gerror_handler(int irq, void *dev)
 {
-	return arm_smmu_gerror_common(irq, dev, kvm_arm_smmu_cmdq_err);
+	int ret;
+	irqreturn_t irq_ret;
+	struct arm_smmu_device *smmu = dev;
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+	bool has_pd = host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE;
+
+	if (has_pd) {
+		ret = pm_runtime_get_if_active(smmu->dev);
+		if (ret <= 0) {
+			dev_err(smmu->dev, "Unable to handle global error interrupt because device not runtime active\n");
+			return IRQ_NONE;
+		}
+	}
+
+	irq_ret = arm_smmu_gerror_common(irq, dev, kvm_arm_smmu_cmdq_err);
+
+	if (has_pd)
+		pm_runtime_put(smmu->dev);
+
+	return irq_ret;
 }
 
 static irqreturn_t kvm_arm_smmu_combined_handler(int irq, void *dev)
@@ -698,6 +737,8 @@ static int kvm_arm_smmu_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	mutex_init(&smmu->streams_mutex);
+
 	ret = kvm_arm_smmu_device_reset(host_smmu);
 	if (ret)
 		return ret;
@@ -719,7 +760,6 @@ static int kvm_arm_smmu_probe(struct platform_device *pdev)
 	hyp_smmu->common.strtab_cfg = smmu->strtab_cfg;
 	hyp_smmu->common.pgsize_bitmap = smmu->pgsize_bitmap;
 	hyp_smmu->common.oas = smmu->oas;
-	hyp_smmu->common.ias = smmu->ias;
 	hyp_smmu->common.mmio_addr = host_smmu->ioaddr;
 	hyp_smmu->common.mmio_size = size;
 	hyp_smmu->common.features = smmu->features;

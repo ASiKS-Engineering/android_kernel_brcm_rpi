@@ -73,20 +73,27 @@ static enum {
 
 #ifdef CONFIG_CMA
 static struct cma *host_s2_cma;
+static size_t host_s2_cma_keep;
 
 static int __init early_kvm_arm_host_s2_cfg(char *arg)
 {
+	char *opt;
+
 	if (!arg)
 		return -EINVAL;
 
-	if (strcmp(arg, "carveout") == 0)
-		host_s2_mode = PKVM_HOST_S2_CARVEOUT;
-	else if (strcmp(arg, "cma") == 0)
-		host_s2_mode = PKVM_HOST_S2_CMA;
-	else if (strcmp(arg, "gcma") == 0)
-		host_s2_mode = PKVM_HOST_S2_GCMA;
-	else
-		return -EINVAL;
+	while ((opt = strsep(&arg, ","))) {
+		if (!strcmp(opt, "carveout"))
+			host_s2_mode = PKVM_HOST_S2_CARVEOUT;
+		else if (!strcmp(opt, "cma"))
+			host_s2_mode = PKVM_HOST_S2_CMA;
+		else if (!strcmp(opt, "gcma"))
+			host_s2_mode = PKVM_HOST_S2_GCMA;
+		else if (!strncmp(opt, "keep=", 5))
+			host_s2_cma_keep = memparse(opt + 5, NULL);
+		else
+			return -EINVAL;
+	}
 
 	return 0;
 }
@@ -113,8 +120,23 @@ static void __init pkvm_host_stage2_drain(void)
 {
 	unsigned long reclaimed = 0;
 
-	if (kvm_nvhe_sym(host_s2_cma_size))
-		reclaimed = __pkvm_reclaim_hyp_alloc_mgt_id(HYP_ALLOC_MGT_HOSTS2_ID, ULONG_MAX);
+	if (kvm_nvhe_sym(host_s2_cma_size)) {
+		unsigned long max = ULONG_MAX;
+
+		if (host_s2_cma_keep) {
+			unsigned long reclaimable;
+
+			reclaimable = kvm_call_hyp_nvhe(__pkvm_hyp_alloc_mgt_reclaimable,
+							HYP_ALLOC_MGT_HOSTS2_ID);
+			max = reclaimable - (host_s2_cma_keep >> PAGE_SHIFT);
+			/* overflow */
+			if (max > reclaimable)
+				max = 0;
+		}
+
+		if (max)
+			reclaimed = __pkvm_reclaim_hyp_alloc_mgt_id(HYP_ALLOC_MGT_HOSTS2_ID, max);
+	}
 
 	kvm_info("Shrunk Hyp Reserved memory by %lu MiB\n", reclaimed >> (20 - PAGE_SHIFT));
 }
@@ -172,38 +194,51 @@ static void __host_stage2_free(void *virt, void *arg, unsigned long order) { WAR
 static void __init pkvm_host_stage2_drain(void) { }
 #endif
 
+static int __init add_hyp_memblock_region(const struct memblock_region *reg)
+{
+	if (*hyp_memblock_nr_ptr >= HYP_MEMBLOCK_REGIONS)
+		return -ENOMEM;
+
+	hyp_memory[*hyp_memblock_nr_ptr] = *reg;
+	(*hyp_memblock_nr_ptr)++;
+
+	return 0;
+}
+
 static int __init register_memblock_regions(void)
 {
+	struct memblock_region pvmfw_reg = {
+		.base	= pvmfw_base,
+		.size	= pvmfw_size,
+		.flags	= MEMBLOCK_NOMAP,
+	};
 	struct memblock_region *reg;
-	bool pvmfw_in_mem = false;
+	bool pvmfw_registered = !pvmfw_size;
+	int ret;
 
 	for_each_mem_region(reg) {
-		if (*hyp_memblock_nr_ptr >= HYP_MEMBLOCK_REGIONS)
-			return -ENOMEM;
+		/* EL2 binary-searches hyp_memory, so insert pvmfw in address order. */
+		if (!pvmfw_registered && pvmfw_base < reg->base + reg->size) {
+			if (memblock_addrs_overlap(reg->base, reg->size, pvmfw_base, pvmfw_size)) {
+				/* If the pvmfw region overlaps a memblock, it must be a subset */
+				if (pvmfw_base < reg->base ||
+				    (pvmfw_base + pvmfw_size) > (reg->base + reg->size))
+					return -EINVAL;
+			} else {
+				ret = add_hyp_memblock_region(&pvmfw_reg);
+				if (ret)
+					return ret;
+			}
+			pvmfw_registered = true;
+		}
 
-		hyp_memory[*hyp_memblock_nr_ptr] = *reg;
-		(*hyp_memblock_nr_ptr)++;
-
-		if (!pvmfw_size || pvmfw_in_mem ||
-			!memblock_addrs_overlap(reg->base, reg->size, pvmfw_base, pvmfw_size))
-			continue;
-		/* If the pvmfw region overlaps a memblock, it must be a subset */
-		if (pvmfw_base < reg->base || (pvmfw_base + pvmfw_size) > (reg->base + reg->size))
-			return -EINVAL;
-		pvmfw_in_mem = true;
+		ret = add_hyp_memblock_region(reg);
+		if (ret)
+			return ret;
 	}
 
-	if (pvmfw_size && !pvmfw_in_mem) {
-		if (*hyp_memblock_nr_ptr >= HYP_MEMBLOCK_REGIONS)
-			return -ENOMEM;
-
-		hyp_memory[*hyp_memblock_nr_ptr] = (struct memblock_region) {
-			.base   = pvmfw_base,
-			.size   = pvmfw_size,
-			.flags  = MEMBLOCK_NOMAP,
-		};
-		(*hyp_memblock_nr_ptr)++;
-	}
+	if (!pvmfw_registered)
+		return add_hyp_memblock_region(&pvmfw_reg);
 
 	return 0;
 }
@@ -273,7 +308,7 @@ static int __init register_moveable_regions(void)
 {
 	struct memblock_region *reg;
 	struct device_node *np;
-	int i = 0, ret = 0, idx = 0;
+	int i = 0, ret = 0, idx;
 
 	for_each_mem_region(reg) {
 		if (i >= PKVM_NR_MOVEABLE_REGS)
@@ -294,6 +329,7 @@ static int __init register_moveable_regions(void)
 	for_each_compatible_node(np, NULL, PKVM_DEVICE_ASSIGN_COMPAT) {
 		struct of_phandle_args args;
 
+		idx = 0;
 		while (!of_parse_phandle_with_fixed_args(np, "devices", 1, idx, &args)) {
 			idx++;
 			ret = register_moveable_fdt_resource(args.np, PKVM_MREG_ASSIGN_MMIO);
@@ -317,8 +353,6 @@ static int __init early_hyp_lm_size_mb_cfg(char *arg)
 	return kstrtoull(arg, 10, &kvm_nvhe_sym(hyp_lm_size_mb));
 }
 early_param("kvm-arm.hyp_lm_size_mb", early_hyp_lm_size_mb_cfg);
-
-DEFINE_STATIC_KEY_FALSE(kvm_ffa_unmap_on_lend);
 
 static int __init early_ffa_max_nr_constituents(char *arg)
 {
@@ -732,7 +766,7 @@ static int pkvm_init_devices(void)
 
 	dev_sz = PAGE_ALIGN(size_mul(sizeof(struct pkvm_device), dev_cnt));
 
-	dev_base = alloc_pages_exact(dev_sz, GFP_KERNEL_ACCOUNT);
+	dev_base = alloc_pages_exact(dev_sz, GFP_KERNEL_ACCOUNT | __GFP_ZERO);
 
 	if (!dev_base)
 		return -ENOMEM;
@@ -859,14 +893,15 @@ int pkvm_enable_smc_forwarding(struct file *kvm_file)
 	if (!file_is_kvm(kvm_file))
 		return -EINVAL;
 
-	if (!kvm_get_kvm_safe(kvm_file->private_data))
-		return -EINVAL;
-
 	kvm = kvm_file->private_data;
 	if (!kvm)
 		return -EINVAL;
 
+	if (!kvm_get_kvm_safe(kvm))
+		return -EINVAL;
+
 	kvm->arch.pkvm.smc_forwarded = true;
+	kvm_put_kvm(kvm);
 
 	return 0;
 }
@@ -1067,7 +1102,7 @@ int pkvm_pgtable_stage2_init(struct kvm_pgtable *pgt, struct kvm_s2_mmu *mmu,
 
 void pkvm_host_reclaim_page(struct kvm *kvm, phys_addr_t ipa)
 {
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = kvm->mm;
 	struct kvm_pinned_page *ppage;
 
 	write_lock(&kvm->mmu_lock);
@@ -1093,7 +1128,7 @@ static int __pkvm_pgtable_stage2_unmap(struct kvm_pgtable *pgt, u64 start, u64 e
 {
 	struct kvm *kvm = kvm_s2_mmu_to_kvm(pgt->mmu);
 	pkvm_handle_t handle = kvm->arch.pkvm.handle;
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = kvm->mm;
 	struct kvm_pinned_page *ppage;
 	struct pkvm_mapping *mapping;
 	u64 pages, nr_busy;
@@ -1754,7 +1789,6 @@ static unsigned long mod_direct_hyp_base;
 
 unsigned long pkvm_el2_mod_kern_va(unsigned long addr)
 {
-#ifdef CONFIG_PKVM_STACKTRACE
 	struct pkvm_el2_module *mod;
 
 	/* Fast lookup into the direct range */
@@ -1772,7 +1806,7 @@ unsigned long pkvm_el2_mod_kern_va(unsigned long addr)
 			return (unsigned long)mod->sections.start +
 				(addr - hyp_va);
 	}
-#endif
+
 	return 0;
 }
 
@@ -2041,7 +2075,21 @@ int __pkvm_handle_smccc_req(struct arm_smccc_res *res, void *arg)
 
 static int early_ffa_unmap_on_lend_cfg(char *arg)
 {
-	static_branch_enable(&kvm_ffa_unmap_on_lend);
+	bool enable;
+
+	if (!arg)
+		kvm_nvhe_sym(__pkvm_ffa_unmap_on_lend) = PKVM_FFA_UNMAP_ON_LEND_ON;
+	else if (!strcmp(arg, "full"))
+		kvm_nvhe_sym(__pkvm_ffa_unmap_on_lend) = PKVM_FFA_UNMAP_ON_LEND_FULL;
+	else {
+		if (!kstrtobool(arg, &enable)) {
+			kvm_nvhe_sym(__pkvm_ffa_unmap_on_lend) = enable;
+		} else {
+			kvm_err("kvm-arm.ffa-unmap-on-lend: Unknown argument '%s'\n", arg);
+			return -EINVAL;
+		}
+	}
+
 	return 0;
 }
 early_param("kvm-arm.ffa-unmap-on-lend", early_ffa_unmap_on_lend_cfg);

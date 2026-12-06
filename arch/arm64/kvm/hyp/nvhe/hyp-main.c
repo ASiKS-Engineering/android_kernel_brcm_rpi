@@ -43,6 +43,9 @@ DEFINE_PER_CPU(struct kvm_nvhe_init_params, kvm_init_params);
  */
 DEFINE_PER_CPU(struct kvm_hyp_req, host_hyp_reqs);
 
+/* Number of implemented GICv3 LRs. Used by flush_hyp_vcpu(). */
+unsigned int hyp_gicv3_nr_lr;
+
 void __kvm_hyp_host_forward_smc(struct kvm_cpu_context *host_ctxt);
 
 static bool (*default_trap_handler)(struct user_pt_regs *regs);
@@ -51,7 +54,12 @@ static void (*mask_serror)(void);
 
 int __pkvm_register_default_trap_handler(bool (*cb)(struct user_pt_regs *))
 {
-	return cmpxchg(&default_trap_handler, NULL, cb) ? -EBUSY : 0;
+	/*
+	 * Paired with smp_load_acquire(&default_trap_handler) in
+	 * handle_trap(). Ensure the module's stores before registration are
+	 * observed before the handler runs.
+	 */
+	return cmpxchg_release(&default_trap_handler, NULL, cb) ? -EBUSY : 0;
 }
 
 void __pkvm_unmask_serror(void)
@@ -213,7 +221,7 @@ static void handle_pvm_entry_sys64(struct pkvm_hyp_vcpu *hyp_vcpu)
 	/* Exceptions have priority on anything else */
 	if (vcpu_get_flag(host_vcpu, PENDING_EXCEPTION)) {
 		/* Exceptions caused by this should be undef exceptions. */
-		u32 esr = (ESR_ELx_EC_UNKNOWN << ESR_ELx_EC_SHIFT);
+		u32 esr = (ESR_ELx_EC_UNKNOWN << ESR_ELx_EC_SHIFT) | ESR_ELx_IL;
 
 		__vcpu_assign_sys_reg(&hyp_vcpu->vcpu, ESR_EL1, esr);
 		kvm_pend_exception(&hyp_vcpu->vcpu, EXCEPT_AA64_EL1_SYNC);
@@ -703,6 +711,7 @@ static void __copy_vcpu_state(const struct kvm_vcpu *from_vcpu,
 	copy_sysreg(TFSRE0_EL1);
 
 	copy_sysreg(SCTLR_EL1);
+	copy_sysreg(SCTLR2_EL1);
 	copy_sysreg(ACTLR_EL1);
 	copy_sysreg(CPACR_EL1);
 	copy_sysreg(ZCR_EL1);
@@ -726,6 +735,8 @@ static void __copy_vcpu_state(const struct kvm_vcpu *from_vcpu,
 
 	copy_sysreg(PIR_EL1);
 	copy_sysreg(PIRE0_EL1);
+	copy_sysreg(POR_EL1);
+	copy_sysreg(POR_EL0);
 }
 
 static void __sync_hyp_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
@@ -804,8 +815,18 @@ static void flush_hyp_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
 		hyp_vcpu->vcpu.arch.hcr_el2 |= READ_ONCE(host_vcpu->arch.hcr_el2) &
 							 (HCR_TWI | HCR_TWE | HCR_VSE);
 
+		/* __hyp_running_vcpu must be NULL in a guest context. */
+		hyp_vcpu->vcpu.arch.ctxt.__hyp_running_vcpu = NULL;
+
 		hyp_vcpu->vcpu.arch.mdcr_el2 = host_vcpu->arch.mdcr_el2;
 		hyp_vcpu->vcpu.arch.vsesr_el2 = host_vcpu->arch.vsesr_el2;
+
+		/* Bound used_lrs by the number of implemented list registers. */
+		hyp_vcpu->vcpu.arch.vgic_cpu.vgic_v3.used_lrs =
+			min_t(unsigned int,
+			      hyp_vcpu->vcpu.arch.vgic_cpu.vgic_v3.used_lrs,
+			      hyp_gicv3_nr_lr);
+
 		flush_debug_state(hyp_vcpu);
 	}
 
@@ -1255,7 +1276,7 @@ static void handle___pkvm_host_split_guest(struct kvm_cpu_context *host_ctxt)
 	ret = __pkvm_host_split_guest(gfn, size, hyp_vcpu);
 
 out:
-	cpu_reg(host_ctxt, 1) = ret;
+	errno_to_smccc(ret, host_ctxt);
 }
 
 static void handle___kvm_adjust_pc(struct kvm_cpu_context *host_ctxt)
@@ -1637,7 +1658,7 @@ static void handle___pkvm_sync_ftrace(struct kvm_cpu_context *host_ctxt)
 {
 	DECLARE_REG(unsigned long, host_func_pg, host_ctxt, 1);
 
-	cpu_reg(host_ctxt, 1) = __pkvm_sync_ftrace(host_func_pg);
+	errno_to_smccc(__pkvm_sync_ftrace(host_func_pg), host_ctxt);
 }
 
 static void handle___pkvm_disable_ftrace(struct kvm_cpu_context *host_ctxt)
@@ -1711,7 +1732,9 @@ static void handle___pkvm_hyp_alloc_mgt_refill(struct kvm_cpu_context *host_ctxt
 
 static void handle___pkvm_hyp_alloc_mgt_reclaimable(struct kvm_cpu_context *host_ctxt)
 {
-	cpu_reg(host_ctxt, 1) = hyp_alloc_mgt_reclaimable();
+	DECLARE_REG(enum hyp_alloc_mgt_id, id, host_ctxt, 1);
+
+	cpu_reg(host_ctxt, 1) = hyp_alloc_mgt_reclaimable(id);
 }
 
 static void handle___pkvm_hyp_alloc_mgt_reclaim(struct kvm_cpu_context *host_ctxt)
@@ -1755,6 +1778,15 @@ static void handle___pkvm_iommu_register_ops(struct kvm_cpu_context *host_ctxt)
 
 	cpu_reg(host_ctxt, 1) = kvm_iommu_register_ops(ops, &drv_id);
 	cpu_reg(host_ctxt, 2) = drv_id;
+}
+
+static void handle___pkvm_iommu_init_atomic_pool(struct kvm_cpu_context *host_ctxt)
+{
+	DECLARE_REG(unsigned long, mc_head, host_ctxt, 1);
+	DECLARE_REG(unsigned long, nr_pages, host_ctxt, 2);
+	struct kvm_hyp_memcache mc = {.head = mc_head, .nr_pages = nr_pages};
+
+	cpu_reg(host_ctxt, 1) = kvm_iommu_init_atomic_pool(&mc);
 }
 
 static void handle___pkvm_devices_init(struct kvm_cpu_context *host_ctxt)
@@ -1999,7 +2031,7 @@ static void handle___pkvm_host_map_guest_mmio(struct kvm_cpu_context *host_ctxt)
 	ret = pkvm_host_map_guest_mmio(hyp_vcpu, pfn, gfn);
 
 out:
-	cpu_reg(host_ctxt, 1) = ret;
+	errno_to_smccc(ret, host_ctxt);
 }
 
 static void handle___pkvm_pviommu_attach(struct kvm_cpu_context *host_ctxt)
@@ -2013,10 +2045,10 @@ static void handle___pkvm_pviommu_attach(struct kvm_cpu_context *host_ctxt)
 static void handle___pkvm_pviommu_add_vsid(struct kvm_cpu_context *host_ctxt)
 {
 	DECLARE_REG(struct kvm *, host_kvm, host_ctxt, 1);
-	DECLARE_REG(pkvm_handle_t, pviommu, host_ctxt, 2);
+	DECLARE_REG(int, pviommu, host_ctxt, 2);
 	DECLARE_REG(pkvm_handle_t, iommu, host_ctxt, 3);
-	DECLARE_REG(pkvm_handle_t, sid, host_ctxt, 4);
-	DECLARE_REG(pkvm_handle_t, vsid, host_ctxt, 5);
+	DECLARE_REG(u32, sid, host_ctxt, 4);
+	DECLARE_REG(u32, vsid, host_ctxt, 5);
 
 	cpu_reg(host_ctxt, 1) = pkvm_pviommu_add_vsid(host_kvm, pviommu, iommu, sid, vsid);
 }
@@ -2045,6 +2077,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_init_module),
 	HANDLE_FUNC(__pkvm_register_hcall),
 	HANDLE_FUNC(__pkvm_iommu_register_ops),
+	HANDLE_FUNC(__pkvm_iommu_init_atomic_pool),
 	HANDLE_FUNC(__pkvm_devices_init),
 	HANDLE_FUNC(__pkvm_late_cpus_finalize),
 	HANDLE_FUNC(__pkvm_prot_finalize),
@@ -2212,7 +2245,9 @@ void handle_trap(struct kvm_cpu_context *host_ctxt)
 		handle_host_mem_abort(host_ctxt);
 		break;
 	default:
-		BUG_ON(!READ_ONCE(default_trap_handler) || !default_trap_handler(&host_ctxt->regs));
+		/* Acquire the handler published by __pkvm_register_default_trap_handler(). */
+		BUG_ON(!smp_load_acquire(&default_trap_handler) ||
+		       !default_trap_handler(&host_ctxt->regs));
 	}
 
 	__hyp_exit();
