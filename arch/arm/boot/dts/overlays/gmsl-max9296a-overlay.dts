@@ -9,8 +9,18 @@
  *   dtoverlay=gmsl-max9296a,ser-max96717          + MAX96717(F) serializer on GMSL link A
  *   dtoverlay=gmsl-max9296a,ser-max9295a          + MAX9295A serializer on GMSL link A
  *   ...,cam0                                      use CAM0 instead of CAM1
- *   ...,addr=0x4a                                 other deserializer address (DIP switch)
+ *   ...,addr=0x48                                 other deserializer address (default 0x68)
  *   ...,link-frequency=<Hz>                       CSI-2 link frequency (default 1.2 GHz)
+ *
+ * Waveshare module notes (measured on a Pi 5):
+ * - The camera connector IO0 line (CAM1: GPIO46 / cam1_reg, CAM0: GPIO34 / cam0_reg)
+ *   powers the deserializer DOWN when high; the board's "LOCK" LED then lights up
+ *   although there is no link. The regulator must therefore stay off: this overlay
+ *   does not touch it, so the kernel drives the line low once cam*_reg probes.
+ *   Do not combine with an overlay that enables that regulator.
+ * - The deserializer answers at 0x68; the CFG DIP switches select serializer
+ *   address and link rate, not the deserializer address.
+ * - GMSL link A is the FAKRA jack labelled CAM0, link B the one labelled CAM1.
  *
  * The camera sensor behind the serializer is not described yet: it is added per camera
  * model (sensor node + serializer CSI input port) once the camera is known.
@@ -35,15 +45,6 @@
 		};
 	};
 
-	/* The camera connector enable GPIO powers the board: keep it on. */
-	reg_frag: fragment@3 {
-		target = <&cam1_reg>;
-		__overlay__ {
-			startup-delay-us = <100000>;
-			regulator-always-on;
-		};
-	};
-
 	i2c_frag: fragment@100 {
 		target = <&i2c_csi_dsi>;
 		__overlay__ {
@@ -51,11 +52,13 @@
 			#size-cells = <0>;
 			status = "okay";
 
-			des: deserializer@48 {
+			des: deserializer@68 {
 				compatible = "maxim,max9296a";
 				#address-cells = <1>;
 				#size-cells = <0>;
-				reg = <0x48>;
+				reg = <0x68>;
+				/* Addresses the serializers of link A/B are remapped to on the Pi bus */
+				i2c-alias-pool = <0x44 0x45>;
 				status = "okay";
 
 				des_ports: ports {
@@ -188,7 +191,6 @@
 		ser-max96717 = <0>, "+110+111";
 		ser-max9295a = <0>, "+112+113";
 		cam0 = <&i2c_frag>, "target:0=", <&i2c_csi_dsi0>,
-		       <&csi_frag>, "target:0=", <&csi0>,
-		       <&reg_frag>, "target:0=", <&cam0_reg>;
+		       <&csi_frag>, "target:0=", <&csi0>;
 	};
 };
